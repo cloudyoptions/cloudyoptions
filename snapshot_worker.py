@@ -2356,7 +2356,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-```[cite: 1]
-
-### Edge Case to Double-Check
-If a contract had **zero** clean samples during the prior session's `08:15–15:15 CT` window and your cron runs between `8:00 AM` and `9:00 AM CT`, `avgSpread` will currently evaluate to `None` (`-`) rather than falling back to an older day or noisy early prints—let me know if you'd prefer a different fallback behavior in that case[cite: 1].
+```[cite: 1, 2]
