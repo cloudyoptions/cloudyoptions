@@ -457,7 +457,7 @@
         <div class="filter-count" id="filter-count">0 matching contracts</div>
     </div>
 
-    <div class="note">Click any table header to sort. Avg Spread% averages clean spread% samples across snapshots (hover cell for sample count). Delta &amp; Theta show Yahoo Greeks when available or compute them when missing, shading mildly more orange on a 0&ndash;80 scale each time Greeks are calculated while keeping text legible. Red rows highlight no-bid, stale, or below-intrinsic quotes.</div>
+    <div class="note">Click any table header to sort. Avg Spread% averages clean spread% samples from the active 08:15–15:15 CT session (or the prior session ending 15:15 CT during 8–9 AM CT). Delta &amp; Theta show Yahoo Greeks when available or compute them when missing, shading mildly more orange on a 0&ndash;80 scale each time Greeks are calculated while keeping text legible. Red rows highlight no-bid, stale, or below-intrinsic quotes.</div>
     <div class="table-wrap">
         <table class="data-table" id="scan-results-table" data-sort-col="" data-sort-dir="">
             <thead>
@@ -773,7 +773,7 @@
                         opacity: 0.72,
                         line: { width: 1, color: "white" }
                     },
-                    text: sub.map(c => `${optType} $${fmtNum(c.strike)} (${c.exp}, ${c.dte}d)<br>Vol: ${Number(c.vol || 0).toLocaleString()} | OI: ${Number(c.oi || 0).toLocaleString()}<br>Avg Spread: ${fmtNum(c.avgSpread, true)} | Last: $${fmtNum(c.last)}`),
+                    text: sub.map(c => `${optType} $${fmtNum(c.strike)} (${c.exp}, ${c.dte}d)<br>Vol: ${Number(c.vol || 0).toLocaleString()} | OI: ${Number(c.oi || 0).toLocaleString()}<br>Session Avg Spread: ${fmtNum(c.avgSpread, true)} | Last: $${fmtNum(c.last)}`),
                     hovertemplate: "%{text}<extra></extra>"
                 };
             });
@@ -781,9 +781,9 @@
             Plotly.newPlot(liqEl, liqTraces, {
                 template: "plotly_white",
                 height: 420,
-                title: { text: `${ticker} Liquidity Map (Volume vs Avg Spread %, Clean Two-Sided Quotes)`, font: { size: 15 } },
+                title: { text: `${ticker} Liquidity Map (Volume vs Session Avg Spread %, Clean Two-Sided Quotes)`, font: { size: 15 } },
                 xaxis: { title: "Volume" },
-                yaxis: { title: "Avg Spread %" },
+                yaxis: { title: "Session Avg Spread %" },
                 legend: { title: { text: "Option Type" } },
                 margin: { l: 60, r: 30, t: 55, b: 50 }
             }, { responsive: true });
@@ -859,10 +859,13 @@
             const spotStr = (snap.spot !== null && snap.spot !== undefined) ? `$${Number(snap.spot).toFixed(2)}` : "N/A";
             const refreshNum = snap.refresh_count ?? snap.sample_rounds ?? (history.length || 1);
             const intervalMin = snap.refresh_interval_minutes ?? SNAPSHOT_PAYLOAD.refresh_interval_minutes ?? 15;
+            const sessionWin = (snap.spread_session && snap.spread_session.window_label)
+                ? snap.spread_session.window_label
+                : "08:15–15:15 CT";
             document.title = `${ticker} Options Scan Dashboard`;
             document.getElementById("dashboard-title").textContent = `${ticker} Options Scanner Dashboard`;
             document.getElementById("dashboard-meta").innerHTML =
-                `Underlying Price: <strong>${spotStr}</strong> | Refresh: <strong>#${refreshNum}</strong> | Background Interval: <strong>Every ${intervalMin} min (weekdays)</strong> | Latest Snapshot: <strong>${escapeHtml(snap.fetched_at || "-")}</strong> (${history.length} in trend)`;
+                `Underlying Price: <strong>${spotStr}</strong> | Refresh: <strong>#${refreshNum}</strong> | Background Interval: <strong>Every ${intervalMin} min</strong> | Spread Window: <strong>${escapeHtml(sessionWin)}</strong> | Latest Snapshot: <strong>${escapeHtml(snap.fetched_at || "-")}</strong> (${history.length} in trend)`;
 
             const warnings = Array.isArray(snap.warnings) ? snap.warnings : [];
             if (warnings.length > 0 && warnBanner && warnList) {
@@ -900,7 +903,8 @@
             tbody.innerHTML = contracts.map(r => {
                 const isFlagged = Boolean(r.noBid || r.stale || r.arb);
                 const rowCls = isFlagged ? ' class="flagged-row"' : "";
-                const spreadTitle = `Averaged across ${r.samples || 0} clean sample(s)`;
+                const winTxt = r.sessionLabel || sessionWin;
+                const spreadTitle = `Averaged across ${r.samples || 0} clean sample(s) in ${winTxt}`;
                 const calcCount = Math.max(0, Math.min(80, Number(r.greekCalcCount || 0)));
                 const calcRatio = calcCount / 80.0;
                 const greekAlpha = calcCount > 0 ? (0.08 + calcRatio * 0.42).toFixed(3) : "0";
@@ -1090,7 +1094,7 @@
             filterTable();
         }
 
-        const AUTO_POLL_INTERVAL_MS = 120000; // Check every 2 minutes for new GitHub Actions commits
+        const AUTO_POLL_INTERVAL_MS = 120000;
         let LAST_SEEN_UPDATED_AT = null;
         let POLL_IN_FLIGHT = false;
 
