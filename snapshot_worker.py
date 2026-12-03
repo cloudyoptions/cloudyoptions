@@ -1109,7 +1109,7 @@ def scan_and_cache_ticker(ticker, config):
             for clist in GLOBAL_STATE.spread_history.get(ticker, {}).values()
             for e in clist
         ]
-        _, spread_meta = get_active_spread_session_window(all_tk_entries, now_ct=now_ct)
+        _, spread_meta = select_session_spread_samples(all_tk_entries, now_ct=now_ct)
 
         GLOBAL_STATE.record_market_snapshot(
             ticker,
