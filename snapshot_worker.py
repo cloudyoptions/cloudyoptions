@@ -8,14 +8,15 @@ Includes data-integrity guards:
 3. Rolling history caps keep trend charts clean, bounded, and responsive.
 """
 
+from datetime import date, datetime, time, timedelta
 import json
 import math
 import os
-import sys
-import time
-from datetime import date, datetime, timedelta
 from pathlib import Path
+import sys
+import time as pytime
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -26,6 +27,13 @@ try:
 except ImportError:
     sys.exit("Missing dependency. Run: pip install -r requirements.txt")
 
+
+CENTRAL_TZ = ZoneInfo("America/Chicago")
+SESSION_START_TIME = time(8, 15)
+SESSION_END_TIME = time(15, 15)
+FALLBACK_START_HOUR = 8
+FALLBACK_END_HOUR = 9
+MAX_PRIOR_SESSION_LOOKBACK_DAYS = 7
 
 SPREAD_SAMPLE_INTERVAL_SECONDS = 60
 BACKGROUND_REFRESH_INTERVAL_MINUTES = 15
@@ -44,11 +52,98 @@ SNAPSHOT_IV_UNRELIABLE_WARN_PCT = 40.0
 RISK_FREE_RATE = 0.045
 
 
+def to_central_dt(dt_val=None) -> datetime:
+    if dt_val is None:
+        return datetime.now(CENTRAL_TZ)
+    if isinstance(dt_val, str):
+        parsed = datetime.fromisoformat(dt_val)
+    elif isinstance(dt_val, pd.Timestamp):
+        parsed = dt_val.to_pydatetime()
+    else:
+        parsed = dt_val
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=CENTRAL_TZ)
+    return parsed.astimezone(CENTRAL_TZ)
+
+
+def is_within_session_window(dt_ct: datetime) -> bool:
+    t = dt_ct.time()
+    return SESSION_START_TIME <= t <= SESSION_END_TIME
+
+
+def get_active_spread_session_window(all_entries: list[dict], now_ct: datetime | None = None):
+    """
+    Determines which session's spread samples should be averaged:
+    - If current time is 8:00 AM - 8:59 AM CT: use the prior session ending at 3:15 PM CT
+      (most recent prior day with session samples up to 15:15 CT, within lookback window).
+    - Otherwise: use the current day's 8:15 AM - 3:15 PM CT session.
+    Returns (target_date, mode_label, window_label).
+    """
+    now_ct = to_central_dt(now_ct)
+    today_ct = now_ct.date()
+
+    if FALLBACK_START_HOUR <= now_ct.hour < FALLBACK_END_HOUR:
+        prior_dates = sorted(
+            {
+                to_central_dt(e["ts"]).date()
+                for e in all_entries
+                if e.get("ts")
+                and (today_ct - to_central_dt(e["ts"]).date()).days >= 1
+                and (today_ct - to_central_dt(e["ts"]).date()).days <= MAX_PRIOR_SESSION_LOOKBACK_DAYS
+                and SESSION_START_TIME <= to_central_dt(e["ts"]).time() <= SESSION_END_TIME
+            },
+            reverse=True,
+        )
+        if prior_dates:
+            target_day = prior_dates[0]
+        else:
+            target_day = today_ct - timedelta(days=1)
+        return (
+            target_day,
+            "prior_1515_ct",
+            f"{target_day.isoformat()} 08:15–15:15 CT (8–9am fallback)",
+        )
+
+    return (
+        today_ct,
+        "current_session_ct",
+        f"{today_ct.isoformat()} 08:15–15:15 CT",
+    )
+
+
+def select_session_spread_samples(entries: list[dict], now_ct: datetime | None = None):
+    """Filters stored spread sample entries to the active session window and returns (values, meta)."""
+    now_ct = to_central_dt(now_ct)
+    target_day, mode, label = get_active_spread_session_window(entries, now_ct=now_ct)
+
+    vals = []
+    for e in entries:
+        ts_raw = e.get("ts")
+        val_raw = e.get("v")
+        if ts_raw is None or val_raw is None:
+            continue
+        try:
+            dt_ct = to_central_dt(ts_raw)
+            fval = float(val_raw)
+        except Exception:
+            continue
+        if not math.isfinite(fval) or not (0.0 <= fval <= 250.0):
+            continue
+        if dt_ct.date() == target_day and is_within_session_window(dt_ct):
+            vals.append(fval)
+
+    return vals, {
+        "mode": mode,
+        "session_date": target_day.isoformat(),
+        "window_label": label,
+    }
+
+
 def get_scan_config():
     """Reads up to 50 watchlist tickers and optional MAX_PREMIUM from environment variables."""
     raw_tickers = os.getenv(
         "TICKERS",
-        "AAL, AAPL, AMZN, AVGO, BAC, CLF, CLSK, COIN, CSCO, F, GOOGL, IBIT, JD, KO, MARA, NVDA, ONDS, OSCR, PEP, PFE, PG, PLTR, QQQ, RIOT, RIVN, RKLB, S, SBUX, SLV, SOFI, SPCX, SPY, SQQQ, T, TSLA, UBER, WMT, WULF, XLE, XLF, XLU, XLP, MCD"
+        "AAL, AAPL, AMZN, AVGO, BAC, CLF, CLSK, COIN, CSCO, F, GOOGL, IBIT, JD, KO, MARA, NVDA, ONDS, OSCR, PEP, PFE, PG, PLTR, QQQ, RIOT, RIVN, RKLB, S, SBUX, SLV, SOFI, SPCX, SPY, SQQQ, T, TSLA, UBER, WMT, WULF, XLE, XLF, XLU, XLP, MCD",
     ).strip()
     if not raw_tickers:
         sys.exit("No ticker(s) entered in TICKERS.")
@@ -156,7 +251,6 @@ def compute_map_bias_flag(df):
     score = 0.0
     notes = []
 
-    # Only include contracts with clean, non-crossed, non-arbitrage quotes for flow/bias signals
     clean_mask = pd.Series(True, index=df.index)
     if "noBid" in df.columns:
         clean_mask &= ~df["noBid"].fillna(False)
@@ -215,7 +309,6 @@ def compute_map_bias_flag(df):
 
     iv_reliable_mask = liq_df["ivReliable"] if "ivReliable" in liq_df.columns else pd.Series(True, index=liq_df.index)
     iv_series = pd.to_numeric(liq_df.get("impliedVolatility"), errors="coerce")
-    # Sanity-bound IV to 1%..400% so corrupted Yahoo IV spikes do not distort skew or slope
     valid_iv_range = iv_series.notna() & (iv_series > 0.01) & (iv_series < 4.0)
     iv_df = liq_df[iv_reliable_mask.fillna(True) & valid_iv_range].copy()
     iv_df["impliedVolatility"] = iv_series.loc[iv_df.index]
@@ -371,50 +464,13 @@ def fetch_one_expiration_raw(ticker_obj, expiration):
         except YFRateLimitError:
             wait_s = 15 * (attempt + 1)
             print(f"    Rate-limited by Yahoo on {expiration}; waiting {wait_s}s before retry...")
-            time.sleep(wait_s)
+            pytime.sleep(wait_s)
         except Exception as exc:
             if attempt < 2:
-                time.sleep(2)
+                pytime.sleep(2)
             else:
                 print(f"    Failed fetching expiration {expiration}: {exc}")
     return None
-
-
-def _norm_cdf(x):
-    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
-
-
-def _norm_pdf(x):
-    return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
-
-
-def black_scholes_greeks(option_type, S, K, T_years, sigma, r=RISK_FREE_RATE):
-    nan_result = {"delta": math.nan, "gamma": math.nan, "theta": math.nan, "vega": math.nan}
-    if any(v is None or (isinstance(v, float) and math.isnan(v)) for v in (S, K, T_years, sigma)):
-        return nan_result
-    if S <= 0 or K <= 0 or T_years <= 0 or sigma <= 0:
-        return nan_result
-    try:
-        sqrt_T = math.sqrt(T_years)
-        d1 = (math.log(S / K) + (r + 0.5 * sigma ** 2) * T_years) / (sigma * sqrt_T)
-        d2 = d1 - sigma * sqrt_T
-        gamma = _norm_pdf(d1) / (S * sigma * sqrt_T)
-        vega = S * _norm_pdf(d1) * sqrt_T / 100.0
-        if option_type == "Call":
-            delta = _norm_cdf(d1)
-            theta_annual = (
-                -(S * _norm_pdf(d1) * sigma) / (2 * sqrt_T)
-                - r * K * math.exp(-r * T_years) * _norm_cdf(d2)
-            )
-        else:
-            delta = _norm_cdf(d1) - 1.0
-            theta_annual = (
-                -(S * _norm_pdf(d1) * sigma) / (2 * sqrt_T)
-                + r * K * math.exp(-r * T_years) * _norm_cdf(-d2)
-            )
-        return {"delta": delta, "gamma": gamma, "theta": theta_annual / 365.0, "vega": vega}
-    except (ValueError, ZeroDivisionError):
-        return nan_result
 
 
 def _norm_cdf(x):
@@ -501,7 +557,6 @@ def add_computed_metrics(df, option_type, expiration, underlying_price, fetch_ti
 
     clean_spread_mask = valid_spread & ~df["arbitrageViolation"]
     raw_spread_pct = spread.where(clean_spread_mask) / mid.where(clean_spread_mask) * 100.0
-    # Bound extreme bid/ask glitches above 250% spread so single-quote anomalies don't skew averages
     df["spreadPct"] = raw_spread_pct.where(raw_spread_pct.isna() | ((raw_spread_pct >= 0) & (raw_spread_pct <= 250.0)))
 
     volume = df["volume"].fillna(0)
@@ -533,7 +588,6 @@ def add_computed_metrics(df, option_type, expiration, underlying_price, fetch_ti
 
     df["ivReliable"] = clean_spread_mask
 
-    # Prefer Yahoo Finance Greeks when provided; fall back to Black-Scholes if unavailable
     yf_greek_aliases = {
         "delta": ["delta", "Delta"],
         "gamma": ["gamma", "Gamma"],
@@ -589,29 +643,32 @@ def add_computed_metrics(df, option_type, expiration, underlying_price, fetch_ti
 
     df["delta"], df["gamma"], df["theta"], df["vega"] = deltas, gammas, thetas, vegas
     df["greekComputed"] = computed_flags
-
     df["contractKey"] = [make_contract_key(r) for _, r in df.iterrows()]
     return df
 
 
-def attach_average_spread(df, state, ticker):
+def attach_average_spread(df, state, ticker, sample_dt_ct=None):
     df = df.copy()
+    now_ct = to_central_dt(sample_dt_ct)
     if state is None:
         df["avgSpreadPct"] = df["spreadPct"]
         df["spreadSampleCount"] = df["spreadPct"].notna().astype(int)
+        df["spreadSessionLabel"] = f"{now_ct.date().isoformat()} 08:15–15:15 CT"
         df["greekCalcCount"] = df.get("greekComputed", pd.Series(False, index=df.index)).astype(int)
         return df
 
     avg_vals = []
     sample_counts = []
+    session_labels = []
     greek_calc_counts = []
     for _, row in df.iterrows():
         key = row.get("contractKey") or make_contract_key(row)
         val = row.get("spreadPct")
-        samples = state.record_spread_sample(ticker, key, val)
-        if samples:
-            avg_vals.append(float(np.mean(samples)))
-            sample_counts.append(len(samples))
+        session_samples, meta = state.record_and_get_session_spreads(ticker, key, val, sample_dt_ct=now_ct)
+        session_labels.append(meta["window_label"])
+        if session_samples:
+            avg_vals.append(float(np.mean(session_samples)))
+            sample_counts.append(len(session_samples))
         else:
             avg_vals.append(math.nan)
             sample_counts.append(0)
@@ -622,6 +679,7 @@ def attach_average_spread(df, state, ticker):
 
     df["avgSpreadPct"] = avg_vals
     df["spreadSampleCount"] = sample_counts
+    df["spreadSessionLabel"] = session_labels
     df["greekCalcCount"] = greek_calc_counts
     return df
 
@@ -683,7 +741,17 @@ def assess_snapshot_quality(full_df):
     return warnings
 
 
-def serialize_ticker_snapshot(ticker, underlying_price, full_df, filtered_df, warnings, vol_insights, sample_round, fetched_at):
+def serialize_ticker_snapshot(
+    ticker,
+    underlying_price,
+    full_df,
+    filtered_df,
+    warnings,
+    vol_insights,
+    sample_round,
+    fetched_at,
+    spread_session_meta=None,
+):
     contracts = []
     for _, row in filtered_df.iterrows():
         iv_raw = row.get("impliedVolatility")
@@ -706,6 +774,7 @@ def serialize_ticker_snapshot(ticker, underlying_price, full_df, filtered_df, wa
             "mid": _clean_num(row.get("midPrice"), 2),
             "avgSpread": _clean_num(row.get("avgSpreadPct", row.get("spreadPct")), 2),
             "samples": int(pd.to_numeric(row.get("spreadSampleCount", 0), errors="coerce") or 0),
+            "sessionLabel": str(row.get("spreadSessionLabel") or (spread_session_meta or {}).get("window_label") or ""),
             "vol": int(pd.to_numeric(row.get("volume", 0), errors="coerce") or 0),
             "oi": int(pd.to_numeric(row.get("openInterest", 0), errors="coerce") or 0),
             "volOi": _clean_num(row.get("volumeOiRatio"), 2),
@@ -729,6 +798,7 @@ def serialize_ticker_snapshot(ticker, underlying_price, full_df, filtered_df, wa
         "sample_rounds": sample_round,
         "refresh_count": sample_round,
         "refresh_interval_minutes": BACKGROUND_REFRESH_INTERVAL_MINUTES,
+        "spread_session": spread_session_meta or {},
         "warnings": warnings,
         "insights": vol_insights,
         "counts": {
@@ -757,12 +827,62 @@ class DashboardState:
         self.snapshots = {}
         self._load()
 
+    def _normalize_spread_entries(self, raw_list, fallback_ts: str):
+        normalized = []
+        if not isinstance(raw_list, list):
+            return normalized
+        for item in raw_list:
+            if isinstance(item, dict) and "v" in item and "ts" in item:
+                try:
+                    dt_ct = to_central_dt(item["ts"])
+                    val = float(item["v"])
+                    if math.isfinite(val) and 0.0 <= val <= 250.0:
+                        normalized.append({"ts": dt_ct.isoformat(), "v": round(val, 4)})
+                except Exception:
+                    continue
+            elif isinstance(item, (int, float)):
+                try:
+                    val = float(item)
+                    if math.isfinite(val) and 0.0 <= val <= 250.0:
+                        normalized.append({"ts": fallback_ts, "v": round(val, 4)})
+                except Exception:
+                    continue
+        return normalized
+
+    def _prune_old_entries(self, entries: list[dict], now_ct: datetime):
+        cutoff_date = now_ct.date() - timedelta(days=MAX_PRIOR_SESSION_LOOKBACK_DAYS)
+        kept = []
+        for e in entries:
+            try:
+                dt_ct = to_central_dt(e["ts"])
+                if dt_ct.date() >= cutoff_date and is_within_session_window(dt_ct):
+                    kept.append({"ts": dt_ct.isoformat(), "v": round(float(e["v"]), 4)})
+            except Exception:
+                continue
+        if len(kept) > MAX_SPREAD_SAMPLES_PER_CONTRACT:
+            del kept[:-MAX_SPREAD_SAMPLES_PER_CONTRACT]
+        return kept
+
     def _load(self):
         if self.state_path.exists():
             try:
                 with open(self.state_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                self.spread_history = data.get("spread_history", {})
+                saved_at_raw = data.get("saved_at")
+                fallback_ts = (
+                    to_central_dt(saved_at_raw).isoformat()
+                    if saved_at_raw
+                    else datetime.now(CENTRAL_TZ).isoformat()
+                )
+                raw_spread = data.get("spread_history", {})
+                cleaned_spread = {}
+                for tk_sym, contracts_map in raw_spread.items():
+                    if isinstance(contracts_map, dict):
+                        cleaned_spread[tk_sym] = {
+                            ckey: self._normalize_spread_entries(clist, fallback_ts)
+                            for ckey, clist in contracts_map.items()
+                        }
+                self.spread_history = cleaned_spread
                 self.market_history = data.get("market_history", {})
                 self.greek_calc_counts = data.get("greek_calc_counts", {})
                 self.sample_rounds = data.get("sample_rounds", {})
@@ -781,9 +901,19 @@ class DashboardState:
                 print(f"[Snapshots] Could not load {self.snapshots_path} ({exc}); starting fresh.")
 
     def save(self):
+        now_ct = datetime.now(CENTRAL_TZ)
+        pruned_spread = {
+            tk_sym: {
+                ckey: self._prune_old_entries(clist, now_ct)
+                for ckey, clist in contracts_map.items()
+            }
+            for tk_sym, contracts_map in self.spread_history.items()
+        }
+        self.spread_history = pruned_spread
+
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "saved_at": now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"),
             "sample_rounds": self.sample_rounds,
             "market_history": self.market_history,
             "greek_calc_counts": self.greek_calc_counts,
@@ -797,7 +927,7 @@ class DashboardState:
 
         self.snapshots_path.parent.mkdir(parents=True, exist_ok=True)
         snap_payload = {
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "updated_at": now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"),
             "refresh_interval_minutes": BACKGROUND_REFRESH_INTERVAL_MINUTES,
             "watchlist": self.config.tickers,
             "tickers": self.snapshots,
@@ -816,19 +946,26 @@ class DashboardState:
         ticker_counts[contract_key] = current
         return current
 
-    def record_spread_sample(self, ticker, contract_key, spread_pct):
+    def record_and_get_session_spreads(self, ticker, contract_key, spread_pct, sample_dt_ct=None):
+        dt_ct = to_central_dt(sample_dt_ct)
         ticker_hist = self.spread_history.setdefault(ticker, {})
-        samples = ticker_hist.setdefault(contract_key, [])
-        if spread_pct is not None and not pd.isna(spread_pct):
+        entries = ticker_hist.setdefault(contract_key, [])
+
+        if spread_pct is not None and not pd.isna(spread_pct) and is_within_session_window(dt_ct):
             fval = float(spread_pct)
             if math.isfinite(fval) and 0.0 <= fval <= 250.0:
-                samples.append(round(fval, 4))
-                if len(samples) > MAX_SPREAD_SAMPLES_PER_CONTRACT:
-                    del samples[:-MAX_SPREAD_SAMPLES_PER_CONTRACT]
-        return list(samples)
+                entries.append({"ts": dt_ct.isoformat(), "v": round(fval, 4)})
+                if len(entries) > MAX_SPREAD_SAMPLES_PER_CONTRACT * 4:
+                    del entries[: -(MAX_SPREAD_SAMPLES_PER_CONTRACT * 4)]
+
+        session_vals, meta = select_session_spread_samples(entries, now_ct=dt_ct)
+        if len(session_vals) > MAX_SPREAD_SAMPLES_PER_CONTRACT:
+            session_vals = session_vals[-MAX_SPREAD_SAMPLES_PER_CONTRACT:]
+        return session_vals, meta
 
     def record_market_snapshot(self, ticker, sample_round, underlying_price, vol_insights, timestamp_str=None):
-        ts = timestamp_str or datetime.now().strftime("%H:%M:%S")
+        now_ct = datetime.now(CENTRAL_TZ)
+        ts = timestamp_str or now_ct.strftime("%H:%M:%S")
         spot_val = (
             round(float(underlying_price), 2)
             if underlying_price is not None and math.isfinite(underlying_price) and underlying_price > 0
@@ -870,7 +1007,7 @@ GLOBAL_STATE = None
 
 
 def print_minutely_data(ticker, underlying_price, full_df, filtered_df, vol_insights, sample_round):
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ts = datetime.now(CENTRAL_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
     px_str = f"${underlying_price:.2f}" if underlying_price is not None and not math.isnan(underlying_price) else "N/A"
     hv = vol_insights.get("current_30d_hv")
     iv = vol_insights.get("atm_iv")
@@ -891,7 +1028,7 @@ def print_minutely_data(ticker, underlying_price, full_df, filtered_df, vol_insi
     print(
         f"  [Snapshot | #{sample_round} @ {ts}] {ticker}: "
         f"Spot={px_str} | Contracts={len(full_df)} (Filtered={len(filtered_df)}) | "
-        f"AvgSpread={mean_spread} | CallVol={cvol_str} | 30dHV={hv_str} | ATM_IV={iv_str} | "
+        f"SessionAvgSpread={mean_spread} | CallVol={cvol_str} | 30dHV={hv_str} | ATM_IV={iv_str} | "
         f"IV/HV={ratio_str} | Bias={bias} ({score:+.2f})"
     )
 
@@ -906,7 +1043,8 @@ def scan_and_cache_ticker(ticker, config):
     if not expirations:
         raise RuntimeError(f"No options expirations returned for {ticker}.")
 
-    cutoff = date.today() + timedelta(days=365)
+    now_ct = datetime.now(CENTRAL_TZ)
+    cutoff = now_ct.date() + timedelta(days=365)
     valid_exps = []
     for e in expirations:
         try:
@@ -920,15 +1058,13 @@ def scan_and_cache_ticker(ticker, config):
         raise RuntimeError(f"No expirations within 365 days for {ticker}.")
 
     all_dfs = []
-    now_ts = datetime.now()
-
     for exp in valid_exps:
         chain = fetch_one_expiration_raw(tk, exp)
         if chain is None:
             continue
 
-        calls_df = add_computed_metrics(chain.calls, "Call", exp, underlying_price, now_ts)
-        puts_df = add_computed_metrics(chain.puts, "Put", exp, underlying_price, now_ts)
+        calls_df = add_computed_metrics(chain.calls, "Call", exp, underlying_price, now_ct)
+        puts_df = add_computed_metrics(chain.puts, "Put", exp, underlying_price, now_ct)
         exp_df = pd.concat([calls_df, puts_df], ignore_index=True)
 
         if not exp_df.empty:
@@ -948,7 +1084,7 @@ def scan_and_cache_ticker(ticker, config):
             all_dfs.append(exp_df)
 
         if config.delay and config.delay > 0:
-            time.sleep(config.delay)
+            pytime.sleep(config.delay)
 
     if not all_dfs:
         raise RuntimeError(f"No option chain rows retrieved across expirations for {ticker}.")
@@ -957,26 +1093,30 @@ def scan_and_cache_ticker(ticker, config):
     if full_df.empty:
         raise RuntimeError(f"Combined option chain is empty for {ticker}.")
 
-    # Reject corrupted chain fetches where every single contract has zero bid or non-positive strike
     valid_strikes = pd.to_numeric(full_df.get("strike"), errors="coerce")
     if (valid_strikes > 0).sum() == 0:
         raise RuntimeError(f"All option strikes invalid for {ticker}.")
 
-    # Compute preliminary metrics & average spreads only after chain sanity check passes
-    full_df = attach_average_spread(full_df, GLOBAL_STATE, ticker)
+    full_df = attach_average_spread(full_df, GLOBAL_STATE, ticker, sample_dt_ct=now_ct)
     filtered_df = apply_filters(full_df, config)
     warnings = assess_snapshot_quality(full_df)
     vol_insights = get_volatility_insights(tk, full_df, underlying_price)
 
-    # Commit round, market_history, and snapshots.json atomically only after full calculation succeeds
     sample_round = GLOBAL_STATE.increment_sample_round(ticker) if GLOBAL_STATE else 1
     if GLOBAL_STATE:
+        all_tk_entries = [
+            e
+            for clist in GLOBAL_STATE.spread_history.get(ticker, {}).values()
+            for e in clist
+        ]
+        _, spread_meta = get_active_spread_session_window(all_tk_entries, now_ct=now_ct)
+
         GLOBAL_STATE.record_market_snapshot(
             ticker,
             sample_round,
             underlying_price,
             vol_insights,
-            timestamp_str=now_ts.strftime("%H:%M:%S"),
+            timestamp_str=now_ct.strftime("%H:%M:%S"),
         )
         snap_obj = serialize_ticker_snapshot(
             ticker,
@@ -986,7 +1126,8 @@ def scan_and_cache_ticker(ticker, config):
             warnings,
             vol_insights,
             sample_round,
-            now_ts.strftime("%Y-%m-%d %H:%M:%S"),
+            now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"),
+            spread_session_meta=spread_meta,
         )
         GLOBAL_STATE.set_snapshot(ticker, snap_obj)
 
@@ -1012,7 +1153,7 @@ def refresh_ticker_with_retry(ticker, config, max_attempts_before_log=3):
                     f"after {attempt} failed attempt(s)."
                 )
                 return False
-            time.sleep(RETRY_DELAY_SECONDS)
+            pytime.sleep(RETRY_DELAY_SECONDS)
 
 
 def build_index_page(out_dir: Path, watchlist: list):
@@ -1476,7 +1617,7 @@ def build_index_page(out_dir: Path, watchlist: list):
         <div class="filter-count" id="filter-count">0 matching contracts</div>
     </div>
 
-    <div class="note">Click any table header to sort. Avg Spread% averages clean spread% samples across snapshots (hover cell for sample count). Delta &amp; Theta show Yahoo Greeks when available or compute them when missing, shading mildly more orange on a 0&ndash;80 scale each time Greeks are calculated while keeping text legible. Red rows highlight no-bid, stale, or below-intrinsic quotes.</div>
+    <div class="note">Click any table header to sort. Avg Spread% averages clean spread% samples from the active 08:15–15:15 CT session (or the prior session ending 15:15 CT during 8–9 AM CT). Delta &amp; Theta show Yahoo Greeks when available or compute them when missing, shading mildly more orange on a 0&ndash;80 scale each time Greeks are calculated while keeping text legible. Red rows highlight no-bid, stale, or below-intrinsic quotes.</div>
     <div class="table-wrap">
         <table class="data-table" id="scan-results-table" data-sort-col="" data-sort-dir="">
             <thead>
@@ -1792,7 +1933,7 @@ def build_index_page(out_dir: Path, watchlist: list):
                         opacity: 0.72,
                         line: { width: 1, color: "white" }
                     },
-                    text: sub.map(c => `${optType} $${fmtNum(c.strike)} (${c.exp}, ${c.dte}d)<br>Vol: ${Number(c.vol || 0).toLocaleString()} | OI: ${Number(c.oi || 0).toLocaleString()}<br>Avg Spread: ${fmtNum(c.avgSpread, true)} | Last: $${fmtNum(c.last)}`),
+                    text: sub.map(c => `${optType} $${fmtNum(c.strike)} (${c.exp}, ${c.dte}d)<br>Vol: ${Number(c.vol || 0).toLocaleString()} | OI: ${Number(c.oi || 0).toLocaleString()}<br>Session Avg Spread: ${fmtNum(c.avgSpread, true)} | Last: $${fmtNum(c.last)}`),
                     hovertemplate: "%{text}<extra></extra>"
                 };
             });
@@ -1800,9 +1941,9 @@ def build_index_page(out_dir: Path, watchlist: list):
             Plotly.newPlot(liqEl, liqTraces, {
                 template: "plotly_white",
                 height: 420,
-                title: { text: `${ticker} Liquidity Map (Volume vs Avg Spread %, Clean Two-Sided Quotes)`, font: { size: 15 } },
+                title: { text: `${ticker} Liquidity Map (Volume vs Session Avg Spread %, Clean Two-Sided Quotes)`, font: { size: 15 } },
                 xaxis: { title: "Volume" },
-                yaxis: { title: "Avg Spread %" },
+                yaxis: { title: "Session Avg Spread %" },
                 legend: { title: { text: "Option Type" } },
                 margin: { l: 60, r: 30, t: 55, b: 50 }
             }, { responsive: true });
@@ -1878,10 +2019,13 @@ def build_index_page(out_dir: Path, watchlist: list):
             const spotStr = (snap.spot !== null && snap.spot !== undefined) ? `$${Number(snap.spot).toFixed(2)}` : "N/A";
             const refreshNum = snap.refresh_count ?? snap.sample_rounds ?? (history.length || 1);
             const intervalMin = snap.refresh_interval_minutes ?? SNAPSHOT_PAYLOAD.refresh_interval_minutes ?? 15;
+            const sessionWin = (snap.spread_session && snap.spread_session.window_label)
+                ? snap.spread_session.window_label
+                : "08:15–15:15 CT";
             document.title = `${ticker} Options Scan Dashboard`;
             document.getElementById("dashboard-title").textContent = `${ticker} Options Scanner Dashboard`;
             document.getElementById("dashboard-meta").innerHTML =
-                `Underlying Price: <strong>${spotStr}</strong> | Refresh: <strong>#${refreshNum}</strong> | Background Interval: <strong>Every ${intervalMin} min (weekdays)</strong> | Latest Snapshot: <strong>${escapeHtml(snap.fetched_at || "-")}</strong> (${history.length} in trend)`;
+                `Underlying Price: <strong>${spotStr}</strong> | Refresh: <strong>#${refreshNum}</strong> | Background Interval: <strong>Every ${intervalMin} min</strong> | Spread Window: <strong>${escapeHtml(sessionWin)}</strong> | Latest Snapshot: <strong>${escapeHtml(snap.fetched_at || "-")}</strong> (${history.length} in trend)`;
 
             const warnings = Array.isArray(snap.warnings) ? snap.warnings : [];
             if (warnings.length > 0 && warnBanner && warnList) {
@@ -1919,7 +2063,8 @@ def build_index_page(out_dir: Path, watchlist: list):
             tbody.innerHTML = contracts.map(r => {
                 const isFlagged = Boolean(r.noBid || r.stale || r.arb);
                 const rowCls = isFlagged ? ' class="flagged-row"' : "";
-                const spreadTitle = `Averaged across ${r.samples || 0} clean sample(s)`;
+                const winTxt = r.sessionLabel || sessionWin;
+                const spreadTitle = `Averaged across ${r.samples || 0} clean sample(s) in ${winTxt}`;
                 const calcCount = Math.max(0, Math.min(80, Number(r.greekCalcCount || 0)));
                 const calcRatio = calcCount / 80.0;
                 const greekAlpha = calcCount > 0 ? (0.08 + calcRatio * 0.42).toFixed(3) : "0";
@@ -2109,7 +2254,7 @@ def build_index_page(out_dir: Path, watchlist: list):
             filterTable();
         }
 
-        const AUTO_POLL_INTERVAL_MS = 120000; // Check every 2 minutes for new GitHub Actions commits
+        const AUTO_POLL_INTERVAL_MS = 120000;
         let LAST_SEEN_UPDATED_AT = null;
         let POLL_IN_FLIGHT = false;
 
@@ -2211,3 +2356,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+```[cite: 1]
+
+### Edge Case to Double-Check
+If a contract had **zero** clean samples during the prior session's `08:15–15:15 CT` window and your cron runs between `8:00 AM` and `9:00 AM CT`, `avgSpread` will currently evaluate to `None` (`-`) rather than falling back to an older day or noisy early prints—let me know if you'd prefer a different fallback behavior in that case[cite: 1].
