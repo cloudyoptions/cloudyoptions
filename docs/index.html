@@ -215,6 +215,16 @@
             margin: 10px 0 8px;
             line-height: 1.5;
         }
+        .chart-story-caption {
+            font-size: 0.85em;
+            color: #334155;
+            background: #f8fafc;
+            border: 1px solid #e2e4e8;
+            border-radius: 6px;
+            padding: 8px 12px;
+            margin: 6px 4px 2px;
+            line-height: 1.45;
+        }
         .chart-box {
             background: white;
             border: 1px solid #e2e4e8;
@@ -418,18 +428,21 @@
         <div class="stat-box"><div class="label">Puts</div><div class="value" id="stat-puts">0</div></div>
     </div>
 
-    <h2>Order Flow Story &amp; Market Interpretation Trend</h2>
-    <div class="story-banner" id="story-banner"><strong>Order Flow Story:</strong> Waiting for persisted history...</div>
+    <h2>Tale of the Tape &amp; Market Interpretation Trend</h2>
+    <div class="story-banner" id="story-banner"><strong>Tale of the Tape:</strong> Waiting for persisted history...</div>
     <div class="chart-box">
         <div id="chart-story" style="width: 100%; height: 760px;"></div>
+        <div class="chart-story-caption" id="caption-story"><strong>Chart Story:</strong> Awaiting history...</div>
     </div>
 
-    <h2>Liquidity Map &amp; Implied Volatility by Expiration</h2>
+    <h2>Liquidity Map &amp; Implied Volatility Smile</h2>
     <div class="chart-box">
         <div id="chart-liquidity" style="width: 100%; height: 420px;"></div>
+        <div class="chart-story-caption" id="caption-liquidity"><strong>Liquidity Map Story:</strong> Awaiting contract flow...</div>
     </div>
     <div class="chart-box">
         <div id="chart-iv" style="width: 100%; height: 420px;"></div>
+        <div class="chart-story-caption" id="caption-iv"><strong>Volatility Smile Story:</strong> Awaiting IV term structure...</div>
     </div>
 
     <h2>Filtered Option Contracts</h2>
@@ -488,7 +501,7 @@
         <div class="filter-count" id="filter-count">0 matching contracts</div>
     </div>
 
-    <div class="note">Click any table header to sort. Avg Spread% averages clean spread% samples during active session windows (08:15–15:15 CT) and preserves prior session data during off-hours (15:00–08:30 CT). Delta &amp; Theta show Yahoo Greeks when available or compute them when missing, shading mildly more orange on a 0&ndash;80 scale each time Greeks are calculated while keeping text legible. Red rows highlight no-bid, stale, or below-intrinsic quotes.</div>
+    <div class="note">Click any table header to sort. Market hours run 08:30–15:00 CT with 15-minute GitHub Actions scans; off-hours (15:00–08:30 CT) preserve prior/closing session data without polluting history. Delta &amp; Theta show Yahoo Greeks when available or compute them when missing, shading mildly more orange on a 0&ndash;80 scale each time Greeks are calculated while keeping text legible. Red rows highlight no-bid, stale, or below-intrinsic quotes.</div>
     <div class="table-wrap">
         <table class="data-table" id="scan-results-table" data-sort-col="" data-sort-dir="">
             <thead>
@@ -602,9 +615,14 @@
             return pct ? `${n.toFixed(dec)}%` : n.toFixed(dec);
         }
 
-        function summarizeNarrative(history) {
+        function summarizeNarrative(history, snap) {
+            const sInfo = (snap && snap.session_info) ? snap.session_info : {};
+            const sessionPrefix = sInfo.is_current_session
+                ? "Current session tape: "
+                : `Continuing from previous session (${escapeHtml(sInfo.session_date || "prior close")}): `;
+
             if (!history || history.length === 0) {
-                return "Awaiting snapshots to build the order-flow narrative.";
+                return sessionPrefix + "Awaiting market-hours snapshots to build the tale of the tape.";
             }
             const first = history[0];
             const latest = history[history.length - 1];
@@ -617,7 +635,7 @@
                 const skewTxt = (latest.skew_diff_pct !== null && latest.skew_diff_pct !== undefined)
                     ? `Put-Call IV skew stands at ${Number(latest.skew_diff_pct) >= 0 ? "+" : ""}${Number(latest.skew_diff_pct).toFixed(2)}%`
                     : "IV skew is flat";
-                return `Initial snapshot (#${latest.round} at ${latest.timestamp}): Bias is <strong>${escapeHtml(latest.bias)}</strong> (score ${Number(latest.score) >= 0 ? "+" : ""}${Number(latest.score).toFixed(2)}; yellow neutral zone is -0.35 to +0.35). ${volTxt}; ${skewTxt}. Additional scheduled market-hours runs will chart directional momentum.`;
+                return `${sessionPrefix}Anchor print (#${latest.round} at ${latest.timestamp}): Bias is <strong>${escapeHtml(latest.bias)}</strong> (score ${Number(latest.score) >= 0 ? "+" : ""}${Number(latest.score).toFixed(2)}; neutral zone -0.35 to +0.35). ${volTxt}; ${skewTxt}.`;
             }
 
             const delta = Number(latest.score) - Number(first.score);
@@ -636,21 +654,21 @@
             }
             const flipTxt = flips.length > 0
                 ? ` Regime shifts: ${flips.join(", ")}.`
-                : ` Regime remained <strong>${escapeHtml(latest.bias)}</strong> across all ${n} samples.`;
+                : ` Regime remained <strong>${escapeHtml(latest.bias)}</strong> across all ${n} tracked pulls.`;
 
             let volTxt = "";
             if (first.call_vol_share !== null && latest.call_vol_share !== null) {
                 const dv = Number(latest.call_vol_share) - Number(first.call_vol_share);
-                volTxt = ` Call volume flow moved ${Number(first.call_vol_share).toFixed(1)}% &rarr; ${Number(latest.call_vol_share).toFixed(1)}% (${dv >= 0 ? "+" : ""}${dv.toFixed(1)}%).`;
+                volTxt = ` Call volume flow moved ${Number(first.call_vol_share).toFixed(1)}% &rarr; ${Number(latest.call_vol_share).toFixed(1)}% (${dv >= 0 ? "+" : ""}${dv.toFixed(1)} pts).`;
             }
 
             let spotTxt = "";
             if (first.spot && latest.spot && Number(first.spot) > 0) {
                 const dpPct = ((Number(latest.spot) - Number(first.spot)) / Number(first.spot)) * 100.0;
-                spotTxt = ` Underlying moved $${Number(first.spot).toFixed(2)} &rarr; $${Number(latest.spot).toFixed(2)} (${dpPct >= 0 ? "+" : ""}${dpPct.toFixed(2)}%).`;
+                spotTxt = ` Spot moved $${Number(first.spot).toFixed(2)} &rarr; $${Number(latest.spot).toFixed(2)} (${dpPct >= 0 ? "+" : ""}${dpPct.toFixed(2)}%).`;
             }
 
-            return `Across <strong>${n}</strong> recent market-hours snapshots (${first.timestamp} &ndash; ${latest.timestamp}), composite order-flow bias ${trend}.${flipTxt}${volTxt}${spotTxt}`;
+            return `${sessionPrefix}Across <strong>${n}</strong> recorded pulls (${first.timestamp} &ndash; ${latest.timestamp}), order-flow bias ${trend}.${flipTxt}${volTxt}${spotTxt}`;
         }
 
         function computeDeltas(values) {
@@ -679,16 +697,24 @@
             const storyEl = document.getElementById("chart-story");
             const liqEl = document.getElementById("chart-liquidity");
             const ivEl = document.getElementById("chart-iv");
+            const capStory = document.getElementById("caption-story");
+            const capLiq = document.getElementById("caption-liquidity");
+            const capIv = document.getElementById("caption-iv");
+
+            const sInfo = (snap && snap.session_info) ? snap.session_info : {};
+            const sessionTag = sInfo.is_current_session ? "Current Session" : `Previous Session (${sInfo.session_date || "prior"})`;
 
             if (!history || history.length === 0) {
                 Plotly.purge(storyEl);
                 storyEl.innerHTML = "<p style='padding:12px;'>No market interpretation history recorded yet.</p>";
+                if (capStory) capStory.innerHTML = "<strong>Chart Story:</strong> No history recorded yet.";
             } else {
                 const times = history.map(h => h.timestamp);
                 const rounds = history.map(h => h.round);
                 const scores = history.map(h => h.score);
                 const biases = history.map(h => h.bias);
                 const summaries = history.map(h => h.summary || "");
+                const printTags = history.map(h => h.print_tag || "INTRADAY");
                 const spots = history.map(h => h.spot);
                 const callVols = history.map(h => h.call_vol_share);
                 const callOis = history.map(h => h.call_oi_share);
@@ -700,7 +726,7 @@
 
                 const markerColors = biases.map(b => b === "Bullish" ? "#16a34a" : (b === "Bearish" ? "#dc2626" : "#ca8a04"));
                 const hoverStory = rounds.map((r, i) =>
-                    `<b>Sample #${r} (${times[i]})</b><br>Regime: <b>${biases[i]}</b> (Score: ${scores[i] >= 0 ? "+" : ""}${Number(scores[i]).toFixed(2)})<br>Drivers: ${escapeHtml(summaries[i])}`
+                    `<b>Sample #${r} (${times[i]} · ${printTags[i]})</b><br>Regime: <b>${biases[i]}</b> (Score: ${scores[i] >= 0 ? "+" : ""}${Number(scores[i]).toFixed(2)})<br>Drivers: ${escapeHtml(summaries[i])}`
                 );
 
                 const traces = [
@@ -748,13 +774,16 @@
                 ];
 
                 const flowRange = symmetricRange([dCallVols, dCallOis], 5.0, 0.30);
+                const latestPt = history[history.length - 1];
+                const lastTag = latestPt.print_tag && latestPt.print_tag !== "INTRADAY" ? ` · Print: ${latestPt.print_tag}` : "";
+
                 const layout = {
                     template: "plotly_white",
                     height: 760,
                     hovermode: "x unified",
                     legend: { orientation: "h", yanchor: "bottom", y: 1.03, xanchor: "left", x: 0 },
                     margin: { l: 60, r: 60, t: 75, b: 50 },
-                    xaxis: { title: "Sample Timestamp (CT)", anchor: "y4", showgrid: true },
+                    xaxis: { title: `Sample Timestamp (CT) · ${sessionTag}${lastTag}`, anchor: "y4", showgrid: true },
                     yaxis:  { title: "Bias Score", range: [-2.4, 2.4], domain: [0.64, 1.0] },
                     yaxis2: { title: "Spot ($)", overlaying: "y", side: "right", showgrid: false },
                     yaxis3: { title: "Δ Flow (pts)", range: flowRange, zeroline: false, domain: [0.33, 0.57] },
@@ -771,12 +800,15 @@
                         { type: "line", xref: "paper", yref: "y4", x0: 0, x1: 1, y0: 0.0, y1: 0.0, line: { color: "#94a3b8", width: 1, dash: "dot" } }
                     ],
                     annotations: [
-                        { text: `${ticker} Composite Order-Flow Bias Score vs. Spot Price (Yellow Strip = -0.35 to +0.35)`, xref: "paper", yref: "paper", x: 0.5, y: 1.025, showarrow: false, font: { size: 13, color: "#1a1a1a" } },
-                        { text: "Liquidity-Weighted Order Flow Shift (Δ vs. First Sample — High Sensitivity)", xref: "paper", yref: "paper", x: 0.5, y: 0.595, showarrow: false, font: { size: 13, color: "#1a1a1a" } },
+                        { text: `${ticker} Bias Score vs. Spot (${sessionTag}) — ${escapeHtml(latestPt.bias)} (${Number(latestPt.score) >= 0 ? "+" : ""}${Number(latestPt.score).toFixed(2)})`, xref: "paper", yref: "paper", x: 0.5, y: 1.025, showarrow: false, font: { size: 13, color: "#1a1a1a" } },
+                        { text: "Liquidity-Weighted Order Flow Shift (Δ vs. First Sample)", xref: "paper", yref: "paper", x: 0.5, y: 0.595, showarrow: false, font: { size: 13, color: "#1a1a1a" } },
                         { text: "Volatility Structure (Put-Call IV Skew %, Term Slope % & ATM IV %)", xref: "paper", yref: "paper", x: 0.5, y: 0.275, showarrow: false, font: { size: 13, color: "#1a1a1a" } }
                     ]
                 };
                 Plotly.newPlot(storyEl, traces, layout, { responsive: true });
+                if (capStory) {
+                    capStory.innerHTML = `<strong>Chart Story (${escapeHtml(sessionTag)}):</strong> Latest pull at <strong>${escapeHtml(latestPt.timestamp)}</strong> shows <strong>${escapeHtml(latestPt.bias)}</strong> bias (${Number(latestPt.score) >= 0 ? "+" : ""}${Number(latestPt.score).toFixed(2)}) — ${escapeHtml(latestPt.summary || "steady tape")}.`;
+                }
             }
 
             const contracts = (snap && Array.isArray(snap.contracts)) ? snap.contracts : [];
@@ -785,6 +817,8 @@
                 liqEl.innerHTML = "<p style='padding:12px;'>No contract data available for liquidity map.</p>";
                 Plotly.purge(ivEl);
                 ivEl.innerHTML = "<p style='padding:12px;'>No reliable IV data available for smile chart.</p>";
+                if (capLiq) capLiq.innerHTML = "<strong>Liquidity Map Story:</strong> No contracts available.";
+                if (capIv) capIv.innerHTML = "<strong>Volatility Smile Story:</strong> No IV points available.";
                 return;
             }
 
@@ -809,20 +843,46 @@
                 };
             });
 
+            const topVolContract = [...cleanLiqContracts].sort((a, b) => Number(b.vol || 0) - Number(a.vol || 0))[0];
+            const tightestSpreadContract = [...cleanLiqContracts].filter(c => Number(c.vol || 0) >= 10).sort((a, b) => Number(a.avgSpread) - Number(b.avgSpread))[0];
+            const liqAnnotations = [];
+            if (topVolContract) {
+                liqAnnotations.push({
+                    x: Number(topVolContract.vol || 0),
+                    y: Number(topVolContract.avgSpread),
+                    text: `Peak Vol: ${topVolContract.type} $${fmtNum(topVolContract.strike)} (${Number(topVolContract.vol || 0).toLocaleString()})`,
+                    showarrow: true, arrowhead: 2, ax: -20, ay: -28,
+                    bgcolor: "rgba(255,255,255,0.9)", bordercolor: "#2563eb", borderwidth: 1,
+                    font: { size: 11, color: "#1e293b" }
+                });
+            }
+
             Plotly.newPlot(liqEl, liqTraces, {
                 template: "plotly_white",
                 height: 420,
-                title: { text: `${ticker} Liquidity Map (Volume vs Session Avg Spread %, Clean Two-Sided Quotes)`, font: { size: 15 } },
-                xaxis: { title: "Volume" },
+                title: { text: `${ticker} Liquidity Map (${sessionTag} · Volume vs. Avg Spread %, Bubble = OI)`, font: { size: 15 } },
+                xaxis: { title: "Contract Volume" },
                 yaxis: { title: "Session Avg Spread %" },
                 legend: { title: { text: "Option Type" } },
+                annotations: liqAnnotations,
                 margin: { l: 60, r: 30, t: 55, b: 50 }
             }, { responsive: true });
+
+            if (capLiq) {
+                const peakStr = topVolContract
+                    ? `Highest volume sits in <strong>${escapeHtml(topVolContract.type)} $${fmtNum(topVolContract.strike)}</strong> (${Number(topVolContract.vol || 0).toLocaleString()} vol, ${fmtNum(topVolContract.avgSpread, true)} avg spread).`
+                    : "No active volume leaders in clean quotes.";
+                const tightStr = tightestSpreadContract
+                    ? ` Tightest active spread (vol &ge; 10) is <strong>${escapeHtml(tightestSpreadContract.type)} $${fmtNum(tightestSpreadContract.strike)}</strong> at <strong>${fmtNum(tightestSpreadContract.avgSpread, true)}</strong>.`
+                    : "";
+                capLiq.innerHTML = `<strong>Liquidity Map Story (${escapeHtml(sessionTag)}):</strong> ${peakStr}${tightStr}`;
+            }
 
             const validIv = contracts.filter(c => !c.noBid && !c.arb && c.iv !== null && c.iv !== undefined && Number(c.iv) > 1 && Number(c.iv) < 400);
             if (validIv.length === 0) {
                 Plotly.purge(ivEl);
                 ivEl.innerHTML = "<p style='padding:12px;'>No reliable IV data available for smile chart.</p>";
+                if (capIv) capIv.innerHTML = "<strong>Volatility Smile Story:</strong> No reliable IV points available.";
                 return;
             }
 
@@ -848,14 +908,42 @@
                 });
             });
 
+            const spotNum = (snap && snap.spot) ? Number(snap.spot) : null;
+            const ivShapes = [];
+            if (spotNum && Number.isFinite(spotNum) && spotNum > 0) {
+                ivShapes.push({
+                    type: "line", x0: spotNum, x1: spotNum, y0: 0, y1: 1, yref: "paper",
+                    line: { color: "#475569", width: 1.5, dash: "dot" }
+                });
+            }
+
             Plotly.newPlot(ivEl, ivTraces, {
                 template: "plotly_white",
                 height: 420,
-                title: { text: `${ticker} Implied Volatility Smile by Expiration`, font: { size: 15 } },
-                xaxis: { title: "Strike Price" },
+                title: { text: `${ticker} Implied Volatility Smile (${sessionTag} · Dotted Line = Spot)`, font: { size: 15 } },
+                xaxis: { title: "Strike Price ($)" },
                 yaxis: { title: "Implied Volatility", tickformat: ".1%" },
+                shapes: ivShapes,
                 margin: { l: 65, r: 30, t: 55, b: 50 }
             }, { responsive: true });
+
+            if (capIv) {
+                const ins = (snap && snap.insights) ? snap.insights : {};
+                const skewPct = (ins.skew_diff_pct !== null && ins.skew_diff_pct !== undefined) ? Number(ins.skew_diff_pct) : null;
+                const slopePct = (ins.iv_slope_pct !== null && ins.iv_slope_pct !== undefined) ? Number(ins.iv_slope_pct) : null;
+                const skewDesc = skewPct === null
+                    ? "Put/Call IV skew is balanced or unmeasured"
+                    : (skewPct >= 2 ? `Downside put skew is elevated (Put IV > Call IV by +${skewPct.toFixed(1)}%)`
+                        : (skewPct <= -2 ? `Upside call skew leads (Call IV > Put IV by +${Math.abs(skewPct).toFixed(1)}%)`
+                            : `Put/Call IV skew is nearly flat (${skewPct >= 0 ? "+" : ""}${skewPct.toFixed(1)}%)`));
+                const slopeDesc = slopePct === null
+                    ? ""
+                    : (slopePct >= 8 ? ` with an inverted/front-loaded term curve (${slopePct >= 0 ? "+" : ""}${slopePct.toFixed(1)}%).`
+                        : (slopePct <= -8 ? ` with a normal contango term curve (${slopePct.toFixed(1)}%).`
+                            : ` with a flat term slope (${slopePct >= 0 ? "+" : ""}${slopePct.toFixed(1)}%).`));
+                const spotDesc = spotNum ? ` Spot reference is <strong>$${spotNum.toFixed(2)}</strong>.` : "";
+                capIv.innerHTML = `<strong>Volatility Smile Story (${escapeHtml(sessionTag)}):</strong> ${skewDesc}${slopeDesc}${spotDesc}`;
+            }
         }
 
         function updateSessionBadge(snap, tel) {
@@ -888,7 +976,7 @@
 
             if (!snap) {
                 if (noticeEl) {
-                    noticeEl.textContent = `No snapshot found yet for ${ticker}. It may not be in the background watchlist or hasn't finished its first clean scan.`;
+                    noticeEl.textContent = `No snapshot found yet for ${ticker}. Market scans begin at 8:30 AM CT on a 15-minute schedule via GitHub Actions.`;
                     noticeEl.classList.add("visible");
                 }
                 document.getElementById("dashboard-title").textContent = `${ticker} Options Scanner Dashboard`;
@@ -911,20 +999,21 @@
             const intervalMin = snap.refresh_interval_minutes ?? SNAPSHOT_PAYLOAD.refresh_interval_minutes ?? 15;
             const sessionWin = (snap.spread_session && snap.spread_session.window_label)
                 ? snap.spread_session.window_label
-                : "08:15–15:15 CT";
+                : "08:30–15:00 CT";
             const openPrintTime = (sInfo.open_print && sInfo.open_print.trade_time_ct) ? `${sInfo.open_print.trade_time_ct} CT` : "pending";
             const closePrintTime = (sInfo.close_print && sInfo.close_print.trade_time_ct) ? `${sInfo.close_print.trade_time_ct} CT` : "pending";
             const lagStr = (sInfo.api_lag_minutes !== undefined && sInfo.api_lag_minutes !== null) ? `~${Number(sInfo.api_lag_minutes).toFixed(0)}m lag` : "";
+            const sessBadgeText = sInfo.is_current_session ? "Current Session" : "Previous Session";
 
-            document.title = `${ticker} Options Scan Dashboard (${sInfo.session_label || "Snapshot"})`;
+            document.title = `${ticker} Options Scan Dashboard (${sessBadgeText})`;
             document.getElementById("dashboard-title").textContent = `${ticker} Options Scanner Dashboard`;
             document.getElementById("dashboard-meta").innerHTML =
-                `Session: <strong>${escapeHtml(sInfo.session_label || "Current Session")}</strong> (${escapeHtml(sInfo.session_date || "-")}) | ` +
+                `Session: <strong>${escapeHtml(sessBadgeText)}</strong> (${escapeHtml(sInfo.session_date || "-")}) | ` +
                 `Underlying Price: <strong>${spotStr}</strong> | ` +
                 `Open/Close Prints: <strong>${escapeHtml(openPrintTime)} / ${escapeHtml(closePrintTime)}</strong>` +
                 (lagStr ? ` (<strong>${escapeHtml(lagStr)}</strong>)` : "") +
                 ` | Spread Window: <strong>${escapeHtml(sessionWin)}</strong> | ` +
-                `Snapshot Time: <strong>${escapeHtml(snap.fetched_at || "-")}</strong> | Refresh #<strong>${refreshNum}</strong> (Every <strong>${intervalMin}m</strong>)`;
+                `Snapshot Time: <strong>${escapeHtml(snap.fetched_at || "-")}</strong> | Refresh #<strong>${refreshNum}</strong> (Every <strong>${intervalMin}m</strong> from 08:30 CT)`;
 
             const warnings = Array.isArray(snap.warnings) ? snap.warnings : [];
             if (warnings.length > 0 && warnBanner && warnList) {
@@ -955,7 +1044,7 @@
             document.getElementById("stat-calls").textContent = counts.calls ?? 0;
             document.getElementById("stat-puts").textContent = counts.puts ?? 0;
 
-            document.getElementById("story-banner").innerHTML = `<strong>Order Flow Story:</strong> ${summarizeNarrative(history)}`;
+            document.getElementById("story-banner").innerHTML = `<strong>Tale of the Tape:</strong> ${summarizeNarrative(history, snap)}`;
 
             const contracts = Array.isArray(snap.contracts) ? snap.contracts : [];
             const tbody = document.getElementById("contracts-tbody");
@@ -1186,8 +1275,8 @@
                     const intervalMin = nextSnap.refresh_interval_minutes ?? 15;
                     const checkedSuffix = !isInitial ? " (auto-checked)" : "";
                     statusEl.textContent = nextUpdatedAt
-                        ? `Every ${intervalMin} min · Last batch: ${nextUpdatedAt}${checkedSuffix}`
-                        : `Every ${intervalMin} min · ${wl.length} tickers configured`;
+                        ? `Every ${intervalMin} min from 08:30 CT · Last batch: ${nextUpdatedAt}${checkedSuffix}`
+                        : `Every ${intervalMin} min from 08:30 CT · ${wl.length} tickers configured`;
                 }
 
                 if (isInitial) {
