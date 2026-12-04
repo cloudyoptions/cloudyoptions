@@ -2,7 +2,7 @@ name: Market Snapshot Job
 
 on:
   schedule:
-    - cron: "*/15 14-21 * * 1-5"
+    - cron: "*/15 13-21 * * 1-5"
   workflow_dispatch:
 
 permissions:
@@ -19,8 +19,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          ref: main
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -49,7 +47,6 @@ jobs:
           if git diff --staged --quiet; then
             echo "No dashboard changes to commit."
           else
-            git commit -m "chore: update 47-ticker market snapshot ($(date -u +'%Y-%m-%d %H:%M UTC'))"
-            git pull --rebase --autostash origin main
-            git push origin main
+            git commit -m "chore: update 50-ticker market snapshot ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            git push
           fi
