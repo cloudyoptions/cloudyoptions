@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
 Cloud Options Snapshot & Volatility Dashboard Builder (Single-Page Watchlist Edition)
-Includes data-integrity, session-sync, and multi-day 80-snapshot cache guards:
+Includes data-integrity, session-sync, multi-option print detection, and multi-day
+80-snapshot cache guards:
 1. Failed or incomplete ticker pulls preserve prior valid snapshot & history entries.
 2. Broken/unreliable quotes (no-bid, crossed markets, below-intrinsic arbitrage, or tiny volume/OI)
    are excluded from spread averages, implied volatility calculations, and bias scoring.
-3. Detects opening and closing prints via volume transitions (high-volume burst followed by
-   lower/stalled volume) around 8:30 AM and 3:00 PM CT, aligned with Yahoo Finance API lag
-   and contract lastTradeDate timestamps.
-4. Protects prior session/closing data during off-hours (3:00 PM - 8:30 AM CT) so off-hours
+3. Detects opening and closing prints via massive multi-option volume surges (breadth of
+   active contracts + volume jump magnitude) within 1 hour of actual market open (08:30 CT)
+   and close (15:00 CT), followed by volume moderation/stall, aligned with Yahoo Finance API
+   lag and contract lastTradeDate timestamps.
+4. Protects prior session/closing data during off-hours (15:00 - 08:30 CT) so off-hours
    pulls do not pollute the 80-snapshot market-hours cache or spread averages.
 5. Preserves and continues the multi-day 80-snapshot trend charts, tale of the tape,
    volatility smile, and liquidity map seamlessly across sessions, clearly labeling
@@ -40,12 +42,20 @@ REGULAR_OPEN_TIME = time(8, 30)
 REGULAR_CLOSE_TIME = time(15, 0)
 SESSION_START_TIME = time(8, 15)
 SESSION_END_TIME = time(15, 15)
-OPEN_DETECT_START = time(8, 25)
-OPEN_DETECT_END = time(9, 45)
-CLOSE_DETECT_START = time(14, 50)
-CLOSE_DETECT_END = time(16, 0)
+
+# Strict 1-hour boundary windows around actual market open (08:30 CT) and close (15:00 CT)
+OPEN_WINDOW_START = time(7, 30)
+OPEN_WINDOW_END = time(9, 30)
+CLOSE_WINDOW_START = time(14, 0)
+CLOSE_WINDOW_END = time(16, 0)
+
 API_FEED_LAG_MINUTES = 15
 MAX_PRIOR_SESSION_LOOKBACK_DAYS = 7
+
+# Multi-option print thresholds (breadth of distinct contracts + volume surge magnitude)
+MIN_PRINT_CONTRACTS_BREADTH = 6
+MIN_PRINT_VOLUME_SURGE = 250.0
+MIN_PRINT_SURGE_RATIO = 1.25
 
 BACKGROUND_REFRESH_INTERVAL_MINUTES = 15
 RETRY_DELAY_SECONDS = 5
@@ -116,17 +126,44 @@ def _compute_chain_volume_metrics(full_df: pd.DataFrame) -> dict:
             "active_volume": 0.0,
             "active_contracts": 0,
             "max_contract_volume": 0.0,
+            "contract_volumes": {},
         }
     vol_s = pd.to_numeric(full_df.get("volume"), errors="coerce").fillna(0.0).clip(lower=0.0)
     total_vol = float(vol_s.sum())
     active_s = vol_s[vol_s >= MIN_VOLUME_FOR_FLOW]
     active_vol = float(active_s.sum())
+
+    contract_vols = {}
+    if "contractKey" in full_df.columns:
+        grouped = vol_s.groupby(full_df["contractKey"]).max()
+        contract_vols = {str(k): round(float(v), 1) for k, v in grouped.items() if float(v) > 0}
+
     return {
         "total_volume": round(total_vol, 1),
         "active_volume": round(active_vol, 1),
         "active_contracts": int(len(active_s)),
         "max_contract_volume": round(float(vol_s.max()) if not vol_s.empty else 0.0, 1),
+        "contract_volumes": contract_vols,
     }
+
+
+def _count_moved_contracts(curr_vols: dict, prev_vols: dict) -> tuple[int, float]:
+    """
+    Counts distinct option contracts whose cumulative volume rose meaningfully since the
+    prior pull, along with the total positive volume gain across those contracts.
+    """
+    if not curr_vols:
+        return 0, 0.0
+    prev_map = prev_vols or {}
+    moved_contracts = 0
+    moved_volume_sum = 0.0
+    for ckey, c_vol in curr_vols.items():
+        p_vol = float(prev_map.get(ckey, 0.0) or 0.0)
+        gain = float(c_vol) - p_vol
+        if gain >= MIN_VOLUME_FOR_FLOW:
+            moved_contracts += 1
+            moved_volume_sum += gain
+    return moved_contracts, round(moved_volume_sum, 1)
 
 
 def resolve_effective_session_date(now_ct: datetime, latest_trade_ct: datetime, prior_session_state: dict | None = None) -> date:
@@ -234,7 +271,7 @@ def get_scan_config():
     """Reads up to 50 watchlist tickers and optional MIN/MAX_PREMIUM from environment variables."""
     raw_tickers = os.getenv(
         "TICKERS",
-        "AAL, AAPL, AMZN, AVGO, BAC, CLF, CLSK, COIN, CSCO, F, GOOGL, IBIT, JD, KO, MARA, NVDA, ONDS, OSCR, PEP, PFE, PG, PLTR, QQQ, RIOT, RIVN, RKLB, S, SBUX, SLV, SOFI, SPCX, SPY, SQQQ, T, TSLA, UBER, WMT, WULF, XLE, XLF, XLU, XLP, MCD, FCX, TLT, DIS",
+        "AAL, AAPL, AMZN, AVGO, BAC, CLF, CLSK, COIN, CSCO, F, GOOGL, IBIT, JD, KO, MARA, NVDA, ONDS, OSCR, PEP, PFE, PG, PLTR, QQQ, RIOT, RIVN, RKLB, S, SBUX, SLV, SOFI, SPCX, SPY, SQQQ, T, TSLA, UBER, WMT, WULF, XLE, XLF, XLU, XLP, DIS, FCX, TLT, MCD, NKE",
     ).strip()
     if not raw_tickers:
         sys.exit("No ticker(s) entered in TICKERS.")
@@ -1063,6 +1100,38 @@ class DashboardState:
             session_vals = session_vals[-MAX_SPREAD_SAMPLES_PER_CONTRACT:]
         return session_vals, meta
 
+    def _is_massive_multi_option_print(
+        self,
+        total_vol: float,
+        prev_vol: float,
+        moved_contracts: int,
+        moved_volume_sum: float,
+        active_contracts: int,
+    ) -> tuple[bool, dict]:
+        """
+        Checks whether a pull represents a massive multi-option volume print rather than
+        a routine tick or single-contract trade:
+        - Requires broad participation across multiple distinct contracts (moved_contracts)
+        - Requires meaningful incremental volume magnitude (vol_delta / moved_volume_sum)
+        """
+        vol_delta = max(0.0, total_vol - prev_vol)
+        vol_ratio = (total_vol / prev_vol) if prev_vol > 0 else (2.0 if total_vol >= MIN_PRINT_VOLUME_SURGE else 1.0)
+
+        breadth_ok = moved_contracts >= MIN_PRINT_CONTRACTS_BREADTH or (
+            prev_vol <= 0 and active_contracts >= MIN_PRINT_CONTRACTS_BREADTH
+        )
+        magnitude_ok = (
+            max(vol_delta, moved_volume_sum) >= MIN_PRINT_VOLUME_SURGE
+            and (prev_vol <= 0 or vol_ratio >= MIN_PRINT_SURGE_RATIO or vol_delta >= MIN_PRINT_VOLUME_SURGE * 2.0)
+        )
+        is_massive = breadth_ok and magnitude_ok
+        return is_massive, {
+            "moved_contracts": moved_contracts,
+            "moved_volume_sum": moved_volume_sum,
+            "vol_delta": round(vol_delta, 1),
+            "vol_ratio": round(vol_ratio, 2),
+        }
+
     def evaluate_session_and_prints(
         self,
         ticker: str,
@@ -1073,8 +1142,10 @@ class DashboardState:
     ) -> dict:
         """
         Determines market hours (08:30 - 15:00 CT) vs off-hours (15:00 - 08:30 CT), aligns API
-        feed delay via lastTradeDate + API_FEED_LAG_MINUTES, and detects opening and closing prints
-        via high-volume -> low-volume / stalled-volume transitions.
+        feed delay via lastTradeDate + API_FEED_LAG_MINUTES, and detects opening/closing prints
+        using strict 1-hour open/close boundary windows (07:30-09:30 CT and 14:00-16:00 CT)
+        combined with massive multi-option volume breadth + magnitude followed by volume
+        moderation/stall.
         """
         now_ct = to_central_dt(now_ct)
         latest_trade_ct = to_central_dt(latest_trade_ct)
@@ -1102,6 +1173,7 @@ class DashboardState:
                     "fetched_at": tel["last_pull"]["fetched_at"],
                     "trade_time_ct": tel["last_pull"]["trade_time_ct"],
                     "total_volume": tel["last_pull"]["total_volume"],
+                    "moved_contracts": tel["last_pull"].get("moved_contracts", 0),
                     "reason": "rolled_into_next_session",
                 }
             tel["session_date"] = session_str
@@ -1117,58 +1189,83 @@ class DashboardState:
         total_vol = float(vol_metrics.get("total_volume", 0.0) or 0.0)
         active_vol = float(vol_metrics.get("active_volume", 0.0) or 0.0)
         active_contracts = int(vol_metrics.get("active_contracts", 0) or 0)
+        curr_contract_vols = vol_metrics.get("contract_volumes") or {}
+        prev_contract_vols = (prev_pull or {}).get("contract_volumes") or {}
+
+        moved_contracts, moved_volume_sum = _count_moved_contracts(curr_contract_vols, prev_contract_vols)
 
         lag_seconds = max(0.0, (now_ct - latest_trade_ct).total_seconds())
-        effective_market_ct = latest_trade_ct if latest_trade_ct <= now_ct else (now_ct - timedelta(minutes=API_FEED_LAG_MINUTES))
+        lag_delta = timedelta(minutes=API_FEED_LAG_MINUTES)
+        # Effective market time accounts for API delay so a 08:30 CT open print arriving at ~08:45 CT
+        # or a 15:00 CT close print arriving at ~15:15 CT maps cleanly to its true market window.
+        effective_market_ct = (
+            latest_trade_ct if (latest_trade_ct <= now_ct and lag_seconds <= 7200)
+            else (now_ct - lag_delta)
+        )
         eff_t = effective_market_ct.time()
         now_t = now_ct.time()
 
         prev_vol = float(prev_pull.get("total_volume", 0.0) or 0.0) if prev_pull else 0.0
         vol_delta = total_vol - prev_vol if prev_pull else total_vol
-        vol_ratio = (total_vol / prev_vol) if (prev_pull and prev_vol > 0) else (1.0 if total_vol > 0 else 0.0)
 
-        # Detect opening print: high volume around/after 08:30 CT (with API delay) followed by lower volume
-        if OPEN_DETECT_START <= eff_t <= OPEN_DETECT_END:
-            if tel.get("open_print") is None and total_vol > 0:
-                if prev_pull is None or total_vol >= prev_vol * 1.15:
-                    tel["open_print"] = {
-                        "session_date": session_str,
-                        "fetched_at": now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"),
-                        "trade_time_ct": effective_market_ct.strftime("%H:%M:%S"),
-                        "total_volume": total_vol,
-                        "stage": "surge_candidate",
-                    }
-            elif tel.get("open_print") and tel["open_print"].get("stage") == "surge_candidate":
-                if total_vol < float(tel["open_print"].get("total_volume", total_vol)) * 0.92 or vol_ratio < 0.90:
+        is_massive_print, print_stats = self._is_massive_multi_option_print(
+            total_vol=total_vol,
+            prev_vol=prev_vol,
+            moved_contracts=moved_contracts,
+            moved_volume_sum=moved_volume_sum,
+            active_contracts=active_contracts,
+        )
+
+        fetched_stamp = now_ct.strftime("%Y-%m-%d %H:%M:%S %Z")
+        in_open_1h = (OPEN_WINDOW_START <= eff_t <= OPEN_WINDOW_END) or (OPEN_WINDOW_START <= now_t <= OPEN_WINDOW_END)
+        in_close_1h = (CLOSE_WINDOW_START <= eff_t <= CLOSE_WINDOW_END) or (CLOSE_WINDOW_START <= now_t <= CLOSE_WINDOW_END)
+
+        # 1. Opening Print detection: strictly within 1h of 08:30 CT (07:30-09:30 CT) on a massive
+        # multi-option volume print (at or after 08:30 CT market open), followed by lower volume pace.
+        if in_open_1h and total_vol > 0:
+            if tel.get("open_print") is None and is_massive_print and (eff_t >= REGULAR_OPEN_TIME or now_t >= REGULAR_OPEN_TIME):
+                tel["open_print"] = {
+                    "session_date": session_str,
+                    "fetched_at": fetched_stamp,
+                    "trade_time_ct": effective_market_ct.strftime("%H:%M:%S"),
+                    "total_volume": total_vol,
+                    "moved_contracts": moved_contracts,
+                    "moved_volume_sum": moved_volume_sum,
+                    "stage": "surge_detected",
+                }
+            elif tel.get("open_print") and tel["open_print"].get("stage") == "surge_detected":
+                surge_vol = float(tel["open_print"].get("total_volume", total_vol) or total_vol)
+                vol_cooled = (prev_vol > 0 and total_vol < prev_vol * 0.94) or (total_vol < surge_vol * 0.95)
+                if vol_cooled:
                     tel["open_print"]["stage"] = "confirmed_high_to_low"
                     tel["open_print"]["confirmed_at"] = now_ct.strftime("%H:%M:%S")
 
         tel["peak_session_volume"] = max(float(tel.get("peak_session_volume", 0.0) or 0.0), total_vol)
 
-        # Detect closing print: high volume around 3:00 PM CT (synced with API delay) followed by lower/stalled volume
-        in_close_window = (CLOSE_DETECT_START <= eff_t <= CLOSE_DETECT_END) or (
-            now_t >= REGULAR_CLOSE_TIME and now_t <= time(16, 15)
-        )
-        if in_close_window and total_vol > 0:
+        # 2. Closing Print detection: strictly within 1h of 15:00 CT (14:00-16:00 CT) on a massive
+        # multi-option volume print near close, followed by volume stall/drop as trading closes.
+        if in_close_1h and total_vol > 0:
             peak_close = float(tel.get("peak_close_window_volume", 0.0) or 0.0)
-            if total_vol >= peak_close:
-                tel["peak_close_window_volume"] = total_vol
-                if tel.get("close_print") is None or not tel["close_print"].get("locked"):
+            if is_massive_print or total_vol >= peak_close:
+                tel["peak_close_window_volume"] = max(peak_close, total_vol)
+                if is_massive_print or tel.get("close_print") is None:
                     tel["close_print"] = {
                         "session_date": session_str,
-                        "fetched_at": now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"),
+                        "fetched_at": fetched_stamp,
                         "trade_time_ct": effective_market_ct.strftime("%H:%M:%S"),
                         "total_volume": total_vol,
+                        "moved_contracts": moved_contracts,
+                        "moved_volume_sum": moved_volume_sum,
                         "locked": False,
                     }
-            elif prev_pull and (
-                (prev_vol > 0 and total_vol <= prev_vol * 0.96)
-                or (abs(vol_delta) < max(5.0, prev_vol * 0.01) and eff_t >= REGULAR_CLOSE_TIME)
-            ):
-                if tel.get("close_print") and not tel["close_print"].get("locked"):
+            elif tel.get("close_print") and not tel["close_print"].get("locked") and prev_pull and prev_vol > 0:
+                vol_stalled_or_dropped = (
+                    abs(vol_delta) <= max(5.0, prev_vol * 0.01) or total_vol <= prev_vol * 0.96
+                ) and (eff_t >= REGULAR_CLOSE_TIME or now_t >= REGULAR_CLOSE_TIME)
+                if vol_stalled_or_dropped:
                     tel["close_print"]["locked"] = True
-                    tel["close_print"]["confirmed_drop_at"] = now_ct.strftime("%H:%M:%S")
-                    tel["close_print"]["post_drop_volume"] = total_vol
+                    tel["close_print"]["confirmed_stall_at"] = now_ct.strftime("%H:%M:%S")
+                    tel["close_print"]["post_stall_volume"] = total_vol
                     tel["market_closed"] = True
 
         # Determine whether the options market is closed right now
@@ -1185,9 +1282,10 @@ class DashboardState:
             if now_t >= REGULAR_CLOSE_TIME and tel.get("close_print") is None and total_vol > 0:
                 tel["close_print"] = {
                     "session_date": session_str,
-                    "fetched_at": now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"),
+                    "fetched_at": fetched_stamp,
                     "trade_time_ct": effective_market_ct.strftime("%H:%M:%S"),
                     "total_volume": total_vol,
+                    "moved_contracts": moved_contracts,
                     "locked": True,
                 }
             tel["market_closed"] = True
@@ -1199,17 +1297,20 @@ class DashboardState:
         print_tag = "INTRADAY"
         if off_hours_clock:
             print_tag = "OFF_HOURS"
-        elif tel.get("open_print") and tel["open_print"].get("fetched_at") == now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"):
+        elif tel.get("open_print") and tel["open_print"].get("fetched_at") == fetched_stamp:
             print_tag = "OPENING_PRINT"
-        elif tel.get("close_print") and tel["close_print"].get("fetched_at") == now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"):
+        elif tel.get("close_print") and tel["close_print"].get("fetched_at") == fetched_stamp:
             print_tag = "CLOSING_PRINT"
 
         current_pull_rec = {
-            "fetched_at": now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"),
+            "fetched_at": fetched_stamp,
             "trade_time_ct": effective_market_ct.strftime("%H:%M:%S"),
             "total_volume": total_vol,
             "active_volume": active_vol,
+            "moved_contracts": moved_contracts,
+            "moved_volume_sum": moved_volume_sum,
             "print_tag": print_tag,
+            "contract_volumes": curr_contract_vols,
         }
         tel["prev_pull"] = prev_pull
         tel["last_pull"] = current_pull_rec
@@ -1241,6 +1342,9 @@ class DashboardState:
             "total_volume": total_vol,
             "active_volume": active_vol,
             "vol_delta": round(vol_delta, 1),
+            "moved_contracts": moved_contracts,
+            "moved_volume_sum": moved_volume_sum,
+            "print_stats": print_stats,
             "open_print": tel.get("open_print"),
             "close_print": tel.get("close_print"),
         }
@@ -1264,6 +1368,8 @@ class DashboardState:
             "full_ts": now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"),
             "session_date": s_date,
             "print_tag": (session_info or {}).get("print_tag", "INTRADAY"),
+            "moved_contracts": (session_info or {}).get("moved_contracts", 0),
+            "moved_volume_sum": (session_info or {}).get("moved_volume_sum", 0.0),
             "spot": spot_val,
             "bias": vol_insights.get("map_bias", "Neutral"),
             "score": float(vol_insights.get("map_bias_score", 0.0) or 0.0),
@@ -1318,10 +1424,15 @@ def print_minutely_data(ticker, underlying_price, full_df, filtered_df, vol_insi
     s_info = session_info or {}
     s_label = s_info.get("session_label", "Current Session")
     p_tag = s_info.get("print_tag", "INTRADAY")
-    rec_flag = f"CACHED ({cache_len}/{MAX_MARKET_HISTORY_SAMPLES})" if s_info.get("record_market_data", True) else f"PRESERVED ({cache_len}/{MAX_MARKET_HISTORY_SAMPLES})"
+    moved_c = s_info.get("moved_contracts", 0)
+    rec_flag = (
+        f"CACHED ({cache_len}/{MAX_MARKET_HISTORY_SAMPLES})"
+        if s_info.get("record_market_data", True)
+        else f"PRESERVED ({cache_len}/{MAX_MARKET_HISTORY_SAMPLES})"
+    )
 
     print(
-        f"  [Snapshot | #{sample_round} @ {ts}] {ticker} [{s_label} | {p_tag} | {rec_flag}]: "
+        f"  [Snapshot | #{sample_round} @ {ts}] {ticker} [{s_label} | {p_tag} | Moved={moved_c}c | {rec_flag}]: "
         f"Spot={px_str} | Contracts={len(full_df)} (Filtered={len(filtered_df)}) | "
         f"SessionAvgSpread={mean_spread} | CallVol={cvol_str} | 30dHV={hv_str} | ATM_IV={iv_str} | "
         f"IV/HV={ratio_str} | Bias={bias} ({score:+.2f})"
@@ -2233,6 +2344,7 @@ def build_index_page(out_dir: Path, watchlist: list):
                 const biases = history.map(h => h.bias);
                 const summaries = history.map(h => h.summary || "");
                 const printTags = history.map(h => h.print_tag || "INTRADAY");
+                const movedCounts = history.map(h => Number(h.moved_contracts || 0));
                 const spots = history.map(h => h.spot);
                 const callVols = history.map(h => h.call_vol_share);
                 const callOis = history.map(h => h.call_oi_share);
@@ -2244,10 +2356,9 @@ def build_index_page(out_dir: Path, watchlist: list):
 
                 const markerColors = biases.map(b => b === "Bullish" ? "#16a34a" : (b === "Bearish" ? "#dc2626" : "#ca8a04"));
                 const hoverStory = rounds.map((r, i) =>
-                    `<b>Snapshot #${r} (${escapeHtml(xLabels[i])} CT · ${escapeHtml(printTags[i])})</b><br>Regime: <b>${biases[i]}</b> (Score: ${scores[i] >= 0 ? "+" : ""}${Number(scores[i]).toFixed(2)})<br>Drivers: ${escapeHtml(summaries[i])}`
+                    `<b>Snapshot #${r} (${escapeHtml(xLabels[i])} CT · ${escapeHtml(printTags[i])}, ${movedCounts[i]}c moved)</b><br>Regime: <b>${biases[i]}</b> (Score: ${scores[i] >= 0 ? "+" : ""}${Number(scores[i]).toFixed(2)})<br>Drivers: ${escapeHtml(summaries[i])}`
                 );
 
-                // Vertical day-boundary markers across the multi-day 80-snapshot cache
                 const dayShapes = [];
                 const dayAnnotations = [];
                 let prevSessionDate = null;
@@ -2376,7 +2487,6 @@ def build_index_page(out_dir: Path, watchlist: list):
                 c => !c.noBid && !c.arb && c.avgSpread !== null && c.avgSpread !== undefined && Number.isFinite(Number(c.avgSpread))
             );
 
-            // Build Liquidity Map narrative readout & focal point annotation
             const liquidSweetSpot = cleanLiqContracts
                 .filter(c => Number(c.vol || 0) > 0 && Number(c.avgSpread) <= 15.0)
                 .sort((a, b) => (Number(b.vol || 0) / (1 + Number(b.avgSpread))) - (Number(a.vol || 0) / (1 + Number(a.avgSpread))));
@@ -2589,13 +2699,16 @@ def build_index_page(out_dir: Path, watchlist: list):
 
             const sInfo = snap.session_info || {};
             const spotStr = (snap.spot !== null && snap.spot !== undefined) ? `$${Number(snap.spot).toFixed(2)}` : "N/A";
-            const refreshNum = snap.refresh_count ?? snap.sample_rounds ?? (history.length || 1);
             const intervalMin = snap.refresh_interval_minutes ?? SNAPSHOT_PAYLOAD.refresh_interval_minutes ?? 15;
             const sessionWin = (snap.spread_session && snap.spread_session.window_label)
                 ? snap.spread_session.window_label
                 : "08:15–15:15 CT";
-            const openPrintTime = (sInfo.open_print && sInfo.open_print.trade_time_ct) ? `${sInfo.open_print.trade_time_ct} CT` : "pending";
-            const closePrintTime = (sInfo.close_print && sInfo.close_print.trade_time_ct) ? `${sInfo.close_print.trade_time_ct} CT` : "pending";
+            const openPrintTime = (sInfo.open_print && sInfo.open_print.trade_time_ct)
+                ? `${sInfo.open_print.trade_time_ct} CT (${sInfo.open_print.moved_contracts || 0}c)`
+                : "pending";
+            const closePrintTime = (sInfo.close_print && sInfo.close_print.trade_time_ct)
+                ? `${sInfo.close_print.trade_time_ct} CT (${sInfo.close_print.moved_contracts || 0}c)`
+                : "pending";
             const lagStr = (sInfo.api_lag_minutes !== undefined && sInfo.api_lag_minutes !== null) ? `~${Number(sInfo.api_lag_minutes).toFixed(0)}m lag` : "";
             const shownDate = sInfo.active_session_date || sInfo.session_date || "-";
 
