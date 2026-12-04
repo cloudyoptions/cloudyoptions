@@ -1,27 +1,21 @@
 #!/usr/bin/env python3
 """
 Cloud Options Snapshot & Volatility Dashboard Builder (Single-Page Watchlist Edition)
-Designed for stateless GitHub Actions 15-minute batch runs (M-F 08:15 AM - 3:30 PM CT)
-backed by persisted docs/data/state.json and docs/data/snapshots.json on GitHub Pages.
-
-Key behaviors:
-1. Caches up to 80 rolling snapshots per ticker across available data without resetting
-   snapshot counts to 1.
-2. Uses all available cached data (history, spread timestamps, and volume transitions)
-   to evaluate market_is_open, opening prints, and closing prints.
-3. Records and averages spread samples strictly when market_is_open is True.
-4. Tale of the tape and trend charts display all available cached snapshot stories
-   from open-market times (`market_is_open == True`), while preserving the latest
-   valid open-market snapshot, liquidity map, and volatility smile across sessions.
+Includes data-integrity guards:
+1. Failed or incomplete ticker pulls preserve prior valid snapshot & history entries.
+2. Broken/unreliable quotes (no-bid, crossed markets, below-intrinsic arbitrage, or tiny volume/OI)
+   are excluded from spread averages, implied volatility calculations, and bias scoring.
+3. Market-open filtering strips off-market entries and displays all available market-open
+   snapshots up to the 80-snapshot rolling cap.
 """
 
-from datetime import date, datetime, time, timedelta
 import json
 import math
 import os
-from pathlib import Path
 import sys
-import time as pytime
+import time
+from datetime import date, datetime, time as dt_time, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -35,29 +29,14 @@ except ImportError:
     sys.exit("Missing dependency. Run: pip install -r requirements.txt")
 
 
-CENTRAL_TZ = ZoneInfo("America/Chicago")
-REGULAR_OPEN_TIME = time(8, 30)
-REGULAR_CLOSE_TIME = time(15, 0)
-SESSION_START_TIME = time(8, 15)
-SESSION_END_TIME = time(15, 30)
-OPEN_SCAN_START_TIME = time(8, 15)
-OPEN_DETECT_START = time(8, 25)
-OPEN_DETECT_END = time(9, 45)
-CLOSE_DETECT_START = time(14, 50)
-CLOSE_DETECT_END = time(15, 35)
-API_FEED_LAG_MINUTES = 15
-MAX_PRIOR_SESSION_LOOKBACK_DAYS = 7
-
-MAX_CACHED_SNAPSHOTS = 80
 SPREAD_SAMPLE_INTERVAL_SECONDS = 60
 BACKGROUND_REFRESH_INTERVAL_MINUTES = 15
 RETRY_DELAY_SECONDS = 5
 
 MIN_OI_FOR_RATIO = 25
 MIN_VOLUME_FOR_FLOW = 10
-MAX_SPREAD_SAMPLES_PER_CONTRACT = MAX_CACHED_SNAPSHOTS
-MAX_GREEK_CALC_SCALE = 80
-MAX_MARKET_HISTORY_SAMPLES = MAX_CACHED_SNAPSHOTS
+MAX_SPREAD_SAMPLES_PER_CONTRACT = 80
+MAX_MARKET_HISTORY_SAMPLES = 80
 STALE_QUOTE_DAYS = 3
 ARBITRAGE_TOLERANCE = 0.01
 SNAPSHOT_NO_BID_WARN_PCT = 40.0
@@ -65,197 +44,111 @@ SNAPSHOT_OI_ZERO_WARN_PCT = 40.0
 SNAPSHOT_IV_UNRELIABLE_WARN_PCT = 40.0
 RISK_FREE_RATE = 0.045
 
+ET_ZONE = ZoneInfo("America/New_York")
+MARKET_OPEN_TIME = dt_time(9, 30)
+MARKET_CLOSE_TIME = dt_time(16, 0)
 
-def to_central_dt(dt_val=None) -> datetime:
-    if dt_val is None:
-        return datetime.now(CENTRAL_TZ)
-    if isinstance(dt_val, str):
-        parsed = datetime.fromisoformat(dt_val)
-    elif isinstance(dt_val, pd.Timestamp):
-        parsed = dt_val.to_pydatetime()
+
+def _nth_weekday_of_month(year: int, month: int, weekday: int, nth: int) -> date:
+    first = date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + timedelta(days=offset + (nth - 1) * 7)
+
+
+def _last_weekday_of_month(year: int, month: int, weekday: int) -> date:
+    if month == 12:
+        last = date(year + 1, 1, 1) - timedelta(days=1)
     else:
-        parsed = dt_val
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=CENTRAL_TZ)
-    return parsed.astimezone(CENTRAL_TZ)
+        last = date(year, month + 1, 1) - timedelta(days=1)
+    offset = (last.weekday() - weekday) % 7
+    return last - timedelta(days=offset)
 
 
-def is_weekday_ct(dt_ct: datetime) -> bool:
-    return to_central_dt(dt_ct).weekday() < 5
+def _observed_holiday(d: date) -> date:
+    if d.weekday() == 5:  # Saturday -> Friday
+        return d - timedelta(days=1)
+    if d.weekday() == 6:  # Sunday -> Monday
+        return d + timedelta(days=1)
+    return d
 
 
-def is_within_session_window(dt_ct: datetime) -> bool:
-    dt_ct = to_central_dt(dt_ct)
-    if not is_weekday_ct(dt_ct):
-        return False
-    t = dt_ct.time()
-    return SESSION_START_TIME <= t <= SESSION_END_TIME
-
-
-def is_off_hours_ct(dt_ct: datetime) -> bool:
-    """
-    Outside M-F 08:15 - 15:30 CT (or before regular 08:30 CT open / after 15:00 CT close).
-    """
-    dt_ct = to_central_dt(dt_ct)
-    if not is_weekday_ct(dt_ct):
-        return True
-    t = dt_ct.time()
-    return t < SESSION_START_TIME or t > SESSION_END_TIME
-
-
-def _extract_latest_trade_ct(full_df: pd.DataFrame, fallback_dt: datetime) -> datetime:
-    """Returns the latest contract lastTradeDate in Central Time if available, else fallback_dt."""
-    fallback_ct = to_central_dt(fallback_dt)
-    if full_df is None or full_df.empty or "lastTradeDate" not in full_df.columns:
-        return fallback_ct
-    try:
-        parsed = pd.to_datetime(full_df["lastTradeDate"], errors="coerce", utc=True).dropna()
-        if parsed.empty:
-            return fallback_ct
-        latest_utc = parsed.max().to_pydatetime()
-        latest_ct = to_central_dt(latest_utc)
-        if latest_ct > fallback_ct + timedelta(hours=1):
-            return fallback_ct
-        return latest_ct
-    except Exception:
-        return fallback_ct
-
-
-def _compute_chain_volume_metrics(full_df: pd.DataFrame) -> dict:
-    if full_df is None or full_df.empty:
-        return {
-            "total_volume": 0.0,
-            "active_volume": 0.0,
-            "active_contracts": 0,
-            "max_contract_volume": 0.0,
-        }
-    vol_s = pd.to_numeric(full_df.get("volume"), errors="coerce").fillna(0.0).clip(lower=0.0)
-    total_vol = float(vol_s.sum())
-    active_s = vol_s[vol_s >= MIN_VOLUME_FOR_FLOW]
-    active_vol = float(active_s.sum())
-    return {
-        "total_volume": round(total_vol, 1),
-        "active_volume": round(active_vol, 1),
-        "active_contracts": int(len(active_s)),
-        "max_contract_volume": round(float(vol_s.max()) if not vol_s.empty else 0.0, 1),
+def is_us_market_holiday(d: date) -> bool:
+    holidays = {
+        _observed_holiday(date(d.year, 1, 1)),      # New Year's Day
+        _nth_weekday_of_month(d.year, 1, 0, 3),     # MLK Day (3rd Mon Jan)
+        _nth_weekday_of_month(d.year, 2, 0, 3),     # Presidents' Day (3rd Mon Feb)
+        _last_weekday_of_month(d.year, 5, 0),       # Memorial Day (Last Mon May)
+        _observed_holiday(date(d.year, 6, 19)),     # Juneteenth
+        _observed_holiday(date(d.year, 7, 4)),      # Independence Day
+        _nth_weekday_of_month(d.year, 9, 0, 1),     # Labor Day (1st Mon Sep)
+        _nth_weekday_of_month(d.year, 11, 3, 4),    # Thanksgiving (4th Thu Nov)
+        _observed_holiday(date(d.year, 12, 25)),    # Christmas Day
     }
+    return d in holidays
 
 
-def resolve_effective_session_date(now_ct: datetime, latest_trade_ct: datetime, prior_session_state: dict | None = None) -> date:
-    """
-    Determines which Central Time trading date a pull/snapshot belongs to, accounting for
-    API delay and lastTradeDate timestamps.
-    """
-    now_ct = to_central_dt(now_ct)
-    trade_ct = to_central_dt(latest_trade_ct)
-    today_ct = now_ct.date()
-    t = now_ct.time()
-
-    if not is_weekday_ct(now_ct):
-        if trade_ct.date() <= today_ct and is_weekday_ct(trade_ct):
-            return trade_ct.date()
-        d = today_ct
-        while d.weekday() >= 5:
-            d -= timedelta(days=1)
-        return d
-
-    if t < REGULAR_OPEN_TIME:
-        if trade_ct.date() < today_ct and is_weekday_ct(trade_ct):
-            return trade_ct.date()
-        if prior_session_state and prior_session_state.get("session_date"):
-            try:
-                p_date = date.fromisoformat(prior_session_state["session_date"])
-                if p_date < today_ct:
-                    return p_date
-            except ValueError:
-                pass
-        d = today_ct - timedelta(days=1)
-        while d.weekday() >= 5:
-            d -= timedelta(days=1)
-        return d
-
-    if trade_ct.date() == today_ct:
-        return today_ct
-
-    if t < time(8, 50) and (today_ct - trade_ct.date()).days <= MAX_PRIOR_SESSION_LOOKBACK_DAYS:
-        return trade_ct.date()
-
-    return today_ct
-
-
-def get_active_spread_session_window(all_entries: list[dict], now_ct: datetime | None = None):
-    """
-    Determines which session's open-market spread samples should be averaged.
-    Returns (target_date, mode_label, window_label).
-    """
-    now_ct = to_central_dt(now_ct)
-    today_ct = now_ct.date()
-
-    open_entries = [
-        e for e in (all_entries or [])
-        if e.get("ts") and bool(e.get("market_open", True)) and is_within_session_window(to_central_dt(e["ts"]))
-    ]
-
-    if not is_within_session_window(now_ct):
-        candidate_dates = sorted(
-            {to_central_dt(e["ts"]).date() for e in open_entries},
-            reverse=True,
-        )
-        if candidate_dates:
-            target_day = candidate_dates[0]
-        else:
-            d = today_ct if is_weekday_ct(now_ct) and now_ct.time() >= REGULAR_OPEN_TIME else (today_ct - timedelta(days=1))
-            while d.weekday() >= 5:
-                d -= timedelta(days=1)
-            target_day = d
-        return (
-            target_day,
-            "open_market_cached_sync",
-            f"{target_day.isoformat()} 08:15–15:30 CT (open-market cache)",
-        )
-
-    return (
-        today_ct,
-        "current_open_session_ct",
-        f"{today_ct.isoformat()} 08:15–15:30 CT",
-    )
-
-
-def select_session_spread_samples(entries: list[dict], now_ct: datetime | None = None):
-    """Filters stored spread sample entries to open-market entries in the active session window."""
-    now_ct = to_central_dt(now_ct)
-    target_day, mode, label = get_active_spread_session_window(entries, now_ct=now_ct)
-
-    vals = []
-    for e in entries or []:
-        ts_raw = e.get("ts")
-        val_raw = e.get("v")
-        if ts_raw is None or val_raw is None:
-            continue
-        if not bool(e.get("market_open", True)):
-            continue
+def to_et_datetime(dt_like) -> datetime | None:
+    if dt_like is None:
+        return None
+    if isinstance(dt_like, datetime):
+        dt = dt_like
+    else:
+        s = str(dt_like).strip()
+        if not s:
+            return None
         try:
-            dt_ct = to_central_dt(ts_raw)
-            fval = float(val_raw)
-        except Exception:
-            continue
-        if not math.isfinite(fval) or not (0.0 <= fval <= 250.0):
-            continue
-        if dt_ct.date() == target_day and is_within_session_window(dt_ct):
-            vals.append(fval)
+            dt = datetime.fromisoformat(s)
+        except ValueError:
+            parsed = pd.to_datetime(s, errors="coerce")
+            if pd.isna(parsed):
+                return None
+            dt = parsed.to_pydatetime()
 
-    return vals, {
-        "mode": mode,
-        "session_date": target_day.isoformat(),
-        "window_label": label,
-    }
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ZoneInfo("UTC"))
+    return dt.astimezone(ET_ZONE)
+
+
+def is_us_market_open(dt_like=None) -> bool:
+    dt_et = to_et_datetime(datetime.now(ET_ZONE) if dt_like is None else dt_like)
+    if dt_et is None:
+        return False
+    if dt_et.weekday() >= 5:
+        return False
+    if is_us_market_holiday(dt_et.date()):
+        return False
+    t = dt_et.time()
+    return MARKET_OPEN_TIME <= t <= MARKET_CLOSE_TIME
+
+
+def is_market_history_entry_open(entry: dict) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("is_market_open") is False:
+        return False
+    for key in ("recorded_at", "timestamp_et", "fetched_at"):
+        val = entry.get(key)
+        if val:
+            dt_et = to_et_datetime(val)
+            if dt_et is not None:
+                return is_us_market_open(dt_et)
+    ts_str = str(entry.get("timestamp") or "").strip()
+    if ts_str:
+        today_et = datetime.now(ET_ZONE).date()
+        for fmt in ("%H:%M:%S", "%H:%M"):
+            try:
+                parsed_t = datetime.strptime(ts_str, fmt).time()
+                return is_us_market_open(datetime.combine(today_et, parsed_t, tzinfo=ET_ZONE))
+            except ValueError:
+                continue
+    return bool(entry.get("is_market_open", True))
 
 
 def get_scan_config():
-    """Reads up to 50 watchlist tickers and optional MIN/MAX_PREMIUM from environment variables."""
+    """Reads up to 50 watchlist tickers and optional MAX_PREMIUM from environment variables."""
     raw_tickers = os.getenv(
         "TICKERS",
-        "AAL, AAPL, AMZN, AVGO, BAC, CLF, CLSK, COIN, CSCO, F, GOOGL, IBIT, JD, KO, MARA, NVDA, ONDS, OSCR, PEP, PFE, PG, PLTR, QQQ, RIOT, RIVN, RKLB, S, SBUX, SLV, SOFI, SPCX, SPY, SQQQ, T, TSLA, UBER, WMT, WULF, XLE, XLF, XLU, XLP, MCD, FCX, HOOD, TLT, DIS",
+        "AAL, AAPL, AMZN, AVGO, BAC, CLF, CLSK, COIN, CSCO, F, GOOGL, IBIT, JD, KO, MARA, NVDA, ONDS, OSCR, PEP, PFE, PG, PLTR, QQQ, RIOT, RIVN, RKLB, S, SBUX, SLV, SOFI, SPCX, SPY, SQQQ, T, TSLA, UBER, WMT, WULF, XLE, XLF, XLU, XLP"
     ).strip()
     if not raw_tickers:
         sys.exit("No ticker(s) entered in TICKERS.")
@@ -273,15 +166,7 @@ def get_scan_config():
         print(f"Only the first 50 tickers will be scanned: {', '.join(tickers)}")
         print(f"(dropped: {', '.join(dropped)})")
 
-    min_premium = 0.04
-    raw_min = os.getenv("MIN_PREMIUM", "").strip()
-    if raw_min:
-        try:
-            min_premium = float(raw_min)
-        except ValueError:
-            sys.exit(f"'{raw_min}' isn't a valid number.")
-
-    max_premium = 4.0
+    max_premium = None
     raw_max = os.getenv("MAX_PREMIUM", "").strip()
     if raw_max:
         try:
@@ -292,7 +177,7 @@ def get_scan_config():
     return SimpleNamespace(
         tickers=tickers,
         max_premium=max_premium,
-        min_premium=min_premium,
+        min_premium=0.06,
         min_dte=None,
         max_dte=None,
         max_expirations=None,
@@ -576,10 +461,10 @@ def fetch_one_expiration_raw(ticker_obj, expiration):
         except YFRateLimitError:
             wait_s = 15 * (attempt + 1)
             print(f"    Rate-limited by Yahoo on {expiration}; waiting {wait_s}s before retry...")
-            pytime.sleep(wait_s)
+            time.sleep(wait_s)
         except Exception as exc:
             if attempt < 2:
-                pytime.sleep(2)
+                time.sleep(2)
             else:
                 print(f"    Failed fetching expiration {expiration}: {exc}")
     return None
@@ -700,105 +585,48 @@ def add_computed_metrics(df, option_type, expiration, underlying_price, fetch_ti
 
     df["ivReliable"] = clean_spread_mask
 
-    yf_greek_aliases = {
-        "delta": ["delta", "Delta"],
-        "gamma": ["gamma", "Gamma"],
-        "theta": ["theta", "Theta"],
-        "vega": ["vega", "Vega"],
-    }
-    yf_cols = {}
-    for target_col, candidates in yf_greek_aliases.items():
-        matched_series = None
-        for cand in candidates:
-            if cand in df.columns:
-                s = pd.to_numeric(df[cand], errors="coerce")
-                if s.notna().any():
-                    matched_series = s
-                    break
-        yf_cols[target_col] = matched_series if matched_series is not None else pd.Series(math.nan, index=df.index)
-
     T_years = days_to_expiration / 365.0
-    deltas, gammas, thetas, vegas, computed_flags = [], [], [], [], []
-    for idx, (strike, sigma, is_rel) in enumerate(zip(df["strike"], df["impliedVolatility"], df["ivReliable"])):
-        d_val = yf_cols["delta"].iloc[idx]
-        g_val = yf_cols["gamma"].iloc[idx]
-        t_val = yf_cols["theta"].iloc[idx]
-        v_val = yf_cols["vega"].iloc[idx]
-
-        need_calc = (
-            pd.isna(d_val) or not math.isfinite(float(d_val))
-            or pd.isna(t_val) or not math.isfinite(float(t_val))
-        )
-        if need_calc and is_rel and sigma is not None and not pd.isna(sigma) and (0.01 < float(sigma) < 4.0):
-            bs = black_scholes_greeks(option_type, underlying_price, strike, T_years, float(sigma))
-            used_any_calc = False
-            if (pd.isna(d_val) or not math.isfinite(float(d_val))) and math.isfinite(bs["delta"]):
-                d_val = bs["delta"]
-                used_any_calc = True
-            if (pd.isna(g_val) or not math.isfinite(float(g_val))) and math.isfinite(bs["gamma"]):
-                g_val = bs["gamma"]
-                used_any_calc = True
-            if (pd.isna(t_val) or not math.isfinite(float(t_val))) and math.isfinite(bs["theta"]):
-                t_val = bs["theta"]
-                used_any_calc = True
-            if (pd.isna(v_val) or not math.isfinite(float(v_val))) and math.isfinite(bs["vega"]):
-                v_val = bs["vega"]
-                used_any_calc = True
-            computed_flags.append(used_any_calc)
-        else:
-            computed_flags.append(False)
-
-        deltas.append(d_val)
-        gammas.append(g_val)
-        thetas.append(t_val)
-        vegas.append(v_val)
-
+    deltas, gammas, thetas, vegas = [], [], [], []
+    for strike, sigma, is_rel in zip(df["strike"], df["impliedVolatility"], df["ivReliable"]):
+        if not is_rel or sigma is None or pd.isna(sigma) or not (0.01 < float(sigma) < 4.0):
+            deltas.append(math.nan)
+            gammas.append(math.nan)
+            thetas.append(math.nan)
+            vegas.append(math.nan)
+            continue
+        g = black_scholes_greeks(option_type, underlying_price, strike, T_years, float(sigma))
+        deltas.append(g["delta"])
+        gammas.append(g["gamma"])
+        thetas.append(g["theta"])
+        vegas.append(g["vega"])
     df["delta"], df["gamma"], df["theta"], df["vega"] = deltas, gammas, thetas, vegas
-    df["greekComputed"] = computed_flags
+
     df["contractKey"] = [make_contract_key(r) for _, r in df.iterrows()]
     return df
 
 
-def attach_average_spread(df, state, ticker, sample_dt_ct=None, market_is_open: bool = True):
+def attach_average_spread(df, state, ticker):
     df = df.copy()
-    now_ct = to_central_dt(sample_dt_ct)
     if state is None:
-        df["avgSpreadPct"] = df["spreadPct"] if market_is_open else math.nan
-        df["spreadSampleCount"] = df["spreadPct"].notna().astype(int) if market_is_open else 0
-        df["spreadSessionLabel"] = f"{now_ct.date().isoformat()} 08:15–15:30 CT"
-        df["greekCalcCount"] = df.get("greekComputed", pd.Series(False, index=df.index)).astype(int)
+        df["avgSpreadPct"] = df["spreadPct"]
+        df["spreadSampleCount"] = df["spreadPct"].notna().astype(int)
         return df
 
     avg_vals = []
     sample_counts = []
-    session_labels = []
-    greek_calc_counts = []
     for _, row in df.iterrows():
         key = row.get("contractKey") or make_contract_key(row)
         val = row.get("spreadPct")
-        session_samples, meta = state.record_and_get_session_spreads(
-            ticker,
-            key,
-            val,
-            sample_dt_ct=now_ct,
-            market_is_open=market_is_open,
-        )
-        session_labels.append(meta["window_label"])
-        if session_samples:
-            avg_vals.append(float(np.mean(session_samples)))
-            sample_counts.append(len(session_samples))
+        samples = state.get_spread_samples(ticker, key, val)
+        if samples:
+            avg_vals.append(float(np.mean(samples)))
+            sample_counts.append(len(samples))
         else:
             avg_vals.append(math.nan)
             sample_counts.append(0)
 
-        was_computed = bool(row.get("greekComputed", False))
-        calc_count = state.record_greek_calc(ticker, key, was_computed and market_is_open)
-        greek_calc_counts.append(calc_count)
-
     df["avgSpreadPct"] = avg_vals
     df["spreadSampleCount"] = sample_counts
-    df["spreadSessionLabel"] = session_labels
-    df["greekCalcCount"] = greek_calc_counts
     return df
 
 
@@ -859,18 +687,7 @@ def assess_snapshot_quality(full_df):
     return warnings
 
 
-def serialize_ticker_snapshot(
-    ticker,
-    underlying_price,
-    full_df,
-    filtered_df,
-    warnings,
-    vol_insights,
-    sample_round,
-    fetched_at,
-    spread_session_meta=None,
-    session_meta=None,
-):
+def serialize_ticker_snapshot(ticker, underlying_price, full_df, filtered_df, warnings, vol_insights, sample_round, fetched_at, market_open=True):
     contracts = []
     for _, row in filtered_df.iterrows():
         iv_raw = row.get("impliedVolatility")
@@ -893,15 +710,12 @@ def serialize_ticker_snapshot(
             "mid": _clean_num(row.get("midPrice"), 2),
             "avgSpread": _clean_num(row.get("avgSpreadPct", row.get("spreadPct")), 2),
             "samples": int(pd.to_numeric(row.get("spreadSampleCount", 0), errors="coerce") or 0),
-            "sessionLabel": str(row.get("spreadSessionLabel") or (spread_session_meta or {}).get("window_label") or ""),
             "vol": int(pd.to_numeric(row.get("volume", 0), errors="coerce") or 0),
             "oi": int(pd.to_numeric(row.get("openInterest", 0), errors="coerce") or 0),
             "volOi": _clean_num(row.get("volumeOiRatio"), 2),
             "iv": iv_clean,
             "delta": _clean_num(row.get("delta"), 3),
             "theta": _clean_num(row.get("theta"), 3),
-            "greekComputed": bool(row.get("greekComputed", False)),
-            "greekCalcCount": int(pd.to_numeric(row.get("greekCalcCount", 0), errors="coerce") or 0),
             "noBid": bool(row.get("noBid", False)),
             "stale": bool(row.get("staleQuote", False)),
             "arb": bool(row.get("arbitrageViolation", False)),
@@ -914,12 +728,11 @@ def serialize_ticker_snapshot(
         "ticker": ticker,
         "spot": _clean_num(underlying_price, 2),
         "fetched_at": fetched_at,
+        "is_market_open": bool(market_open),
+        "max_market_snapshots": MAX_MARKET_HISTORY_SAMPLES,
         "sample_rounds": sample_round,
         "refresh_count": sample_round,
-        "max_cached_snapshots": MAX_CACHED_SNAPSHOTS,
         "refresh_interval_minutes": BACKGROUND_REFRESH_INTERVAL_MINUTES,
-        "spread_session": spread_session_meta or {},
-        "session_info": session_meta or {},
         "warnings": warnings,
         "insights": vol_insights,
         "counts": {
@@ -943,97 +756,37 @@ class DashboardState:
         self.snapshots_path = snapshots_path
         self.spread_history = {}
         self.market_history = {}
-        self.greek_calc_counts = {}
         self.sample_rounds = {}
         self.snapshots = {}
-        self.session_telemetry = {}
         self._load()
 
-    def _normalize_spread_entries(self, raw_list, fallback_ts: str):
-        normalized = []
-        if not isinstance(raw_list, list):
-            return normalized
-        for item in raw_list:
-            if isinstance(item, dict) and "v" in item and "ts" in item:
-                try:
-                    dt_ct = to_central_dt(item["ts"])
-                    val = float(item["v"])
-                    m_open = bool(item.get("market_open", is_within_session_window(dt_ct)))
-                    if math.isfinite(val) and 0.0 <= val <= 250.0:
-                        normalized.append({
-                            "ts": dt_ct.isoformat(),
-                            "v": round(val, 4),
-                            "market_open": m_open,
-                        })
-                except Exception:
-                    continue
-            elif isinstance(item, (int, float)):
-                try:
-                    val = float(item)
-                    dt_ct = to_central_dt(fallback_ts)
-                    if math.isfinite(val) and 0.0 <= val <= 250.0:
-                        normalized.append({
-                            "ts": dt_ct.isoformat(),
-                            "v": round(val, 4),
-                            "market_open": is_within_session_window(dt_ct),
-                        })
-                except Exception:
-                    continue
-        if len(normalized) > MAX_CACHED_SNAPSHOTS:
-            normalized = normalized[-MAX_CACHED_SNAPSHOTS:]
-        return normalized
-
-    def _prune_old_entries(self, entries: list[dict], now_ct: datetime):
-        cutoff_date = now_ct.date() - timedelta(days=MAX_PRIOR_SESSION_LOOKBACK_DAYS)
-        kept = []
-        for e in entries:
-            try:
-                dt_ct = to_central_dt(e["ts"])
-                m_open = bool(e.get("market_open", is_within_session_window(dt_ct)))
-                if dt_ct.date() >= cutoff_date and is_within_session_window(dt_ct) and m_open:
-                    kept.append({
-                        "ts": dt_ct.isoformat(),
-                        "v": round(float(e["v"]), 4),
-                        "market_open": True,
-                    })
-            except Exception:
+    def _strip_off_market_entries(self):
+        stripped_total = 0
+        cleaned_history = {}
+        for ticker, entries in (self.market_history or {}).items():
+            if not isinstance(entries, list):
+                cleaned_history[ticker] = []
                 continue
-        if len(kept) > MAX_CACHED_SNAPSHOTS:
-            del kept[:-MAX_CACHED_SNAPSHOTS]
-        return kept
+            kept = [e for e in entries if is_market_history_entry_open(e)]
+            stripped_total += max(0, len(entries) - len(kept))
+            if len(kept) > MAX_MARKET_HISTORY_SAMPLES:
+                stripped_total += len(kept) - MAX_MARKET_HISTORY_SAMPLES
+                kept = kept[-MAX_MARKET_HISTORY_SAMPLES:]
+            cleaned_history[ticker] = kept
+            self.sample_rounds[ticker] = len(kept)
+        self.market_history = cleaned_history
+        return stripped_total
 
     def _load(self):
         if self.state_path.exists():
             try:
                 with open(self.state_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                saved_at_raw = data.get("saved_at")
-                fallback_ts = (
-                    to_central_dt(saved_at_raw).isoformat()
-                    if saved_at_raw
-                    else datetime.now(CENTRAL_TZ).isoformat()
-                )
-                raw_spread = data.get("spread_history", {})
-                cleaned_spread = {}
-                for tk_sym, contracts_map in raw_spread.items():
-                    if isinstance(contracts_map, dict):
-                        cleaned_spread[tk_sym] = {
-                            ckey: self._normalize_spread_entries(clist, fallback_ts)
-                            for ckey, clist in contracts_map.items()
-                        }
-                self.spread_history = cleaned_spread
-                raw_mh = data.get("market_history", {})
-                self.market_history = {
-                    tk_sym: (clist[-MAX_CACHED_SNAPSHOTS:] if isinstance(clist, list) else [])
-                    for tk_sym, clist in raw_mh.items()
-                }
-                self.greek_calc_counts = data.get("greek_calc_counts", {})
+                self.spread_history = data.get("spread_history", {})
+                self.market_history = data.get("market_history", {})
                 self.sample_rounds = data.get("sample_rounds", {})
-                self.session_telemetry = data.get("session_telemetry", {})
-                for tk_sym, hist in self.market_history.items():
-                    prior_round = int(self.sample_rounds.get(tk_sym, 0) or 0)
-                    self.sample_rounds[tk_sym] = max(prior_round, len(hist))
-                print(f"[State] Loaded persisted history from {self.state_path} (cap={MAX_CACHED_SNAPSHOTS}).")
+                stripped = self._strip_off_market_entries()
+                print(f"[State] Loaded persisted history from {self.state_path} (stripped {stripped} off-market entries).")
             except Exception as exc:
                 print(f"[State] Could not load {self.state_path} ({exc}); starting fresh.")
 
@@ -1048,30 +801,15 @@ class DashboardState:
                 print(f"[Snapshots] Could not load {self.snapshots_path} ({exc}); starting fresh.")
 
     def save(self):
-        now_ct = datetime.now(CENTRAL_TZ)
-        pruned_spread = {
-            tk_sym: {
-                ckey: self._prune_old_entries(clist, now_ct)
-                for ckey, clist in contracts_map.items()
-            }
-            for tk_sym, contracts_map in self.spread_history.items()
-        }
-        self.spread_history = pruned_spread
-
-        for tk_sym, hist in self.market_history.items():
-            if len(hist) > MAX_CACHED_SNAPSHOTS:
-                del hist[:-MAX_CACHED_SNAPSHOTS]
-            self.sample_rounds[tk_sym] = max(int(self.sample_rounds.get(tk_sym, 0) or 0), len(hist))
-
+        self._strip_off_market_entries()
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "saved_at": now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"),
-            "max_cached_snapshots": MAX_CACHED_SNAPSHOTS,
+            "saved_at": datetime.now(ET_ZONE).strftime("%Y-%m-%d %H:%M:%S %Z"),
+            "market_open_only": True,
+            "max_market_history_samples": MAX_MARKET_HISTORY_SAMPLES,
             "sample_rounds": self.sample_rounds,
             "market_history": self.market_history,
-            "greek_calc_counts": self.greek_calc_counts,
             "spread_history": self.spread_history,
-            "session_telemetry": self.session_telemetry,
         }
         tmp_state = self.state_path.with_suffix(".tmp")
         with open(tmp_state, "w", encoding="utf-8") as f:
@@ -1081,8 +819,9 @@ class DashboardState:
 
         self.snapshots_path.parent.mkdir(parents=True, exist_ok=True)
         snap_payload = {
-            "updated_at": now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"),
-            "max_cached_snapshots": MAX_CACHED_SNAPSHOTS,
+            "updated_at": datetime.now(ET_ZONE).strftime("%Y-%m-%d %H:%M:%S %Z"),
+            "market_open_only": True,
+            "max_market_snapshots": MAX_MARKET_HISTORY_SAMPLES,
             "refresh_interval_minutes": BACKGROUND_REFRESH_INTERVAL_MINUTES,
             "watchlist": self.config.tickers,
             "tickers": self.snapshots,
@@ -1093,287 +832,43 @@ class DashboardState:
         tmp_snap.replace(self.snapshots_path)
         print(f"[Snapshots] Saved {len(self.snapshots)} ticker snapshots to {self.snapshots_path}.")
 
-    def record_greek_calc(self, ticker, contract_key, was_computed: bool):
-        ticker_counts = self.greek_calc_counts.setdefault(ticker, {})
-        current = int(ticker_counts.get(contract_key, 0) or 0)
-        if was_computed:
-            current = min(MAX_GREEK_CALC_SCALE, current + 1)
-        ticker_counts[contract_key] = current
-        return current
-
-    def record_and_get_session_spreads(
-        self,
-        ticker,
-        contract_key,
-        spread_pct,
-        sample_dt_ct=None,
-        market_is_open: bool = True,
-    ):
-        dt_ct = to_central_dt(sample_dt_ct)
+    def _append_spread_sample(self, ticker, contract_key, spread_pct):
         ticker_hist = self.spread_history.setdefault(ticker, {})
-        entries = ticker_hist.setdefault(contract_key, [])
-
-        if (
-            market_is_open
-            and is_within_session_window(dt_ct)
-            and spread_pct is not None
-            and not pd.isna(spread_pct)
-        ):
+        samples = ticker_hist.setdefault(contract_key, [])
+        if spread_pct is not None and not pd.isna(spread_pct):
             fval = float(spread_pct)
             if math.isfinite(fval) and 0.0 <= fval <= 250.0:
-                entries.append({
-                    "ts": dt_ct.isoformat(),
-                    "v": round(fval, 4),
-                    "market_open": True,
-                })
-                if len(entries) > MAX_CACHED_SNAPSHOTS:
-                    del entries[:-MAX_CACHED_SNAPSHOTS]
+                samples.append(round(fval, 4))
+                if len(samples) > MAX_SPREAD_SAMPLES_PER_CONTRACT:
+                    del samples[:-MAX_SPREAD_SAMPLES_PER_CONTRACT]
+        return list(samples)
 
-        session_vals, meta = select_session_spread_samples(entries, now_ct=dt_ct)
-        if len(session_vals) > MAX_CACHED_SNAPSHOTS:
-            session_vals = session_vals[-MAX_CACHED_SNAPSHOTS:]
-        return session_vals, meta
+    def get_spread_samples(self, ticker, contract_key, spread_pct):
+        if is_us_market_open():
+            return self._append_spread_sample(ticker, contract_key, spread_pct)
+        ticker_hist = self.spread_history.get(ticker, {})
+        return list(ticker_hist.get(contract_key, []))
 
-    def evaluate_session_and_prints(
-        self,
-        ticker: str,
-        now_ct: datetime,
-        latest_trade_ct: datetime,
-        vol_metrics: dict,
-        warnings: list[str],
-    ) -> dict:
-        """
-        Evaluates market_is_open, overnight transitions, opening prints, and closing prints
-        using all cached history & telemetry rather than just the last two pulls.
-        """
-        now_ct = to_central_dt(now_ct)
-        latest_trade_ct = to_central_dt(latest_trade_ct)
-        tel = self.session_telemetry.setdefault(
-            ticker,
-            {
-                "session_date": None,
-                "open_print": None,
-                "close_print": None,
-                "market_closed": False,
-                "pull_history": [],
-                "last_pull": None,
-                "prev_pull": None,
-                "peak_session_volume": 0.0,
-                "peak_close_window_volume": 0.0,
-            },
-        )
+    def record_market_snapshot(self, ticker, sample_round, underlying_price, vol_insights, timestamp_str=None, recorded_at_iso=None, market_open=True):
+        existing = [e for e in self.market_history.get(ticker, []) if is_market_history_entry_open(e)]
+        if not market_open:
+            self.market_history[ticker] = existing[-MAX_MARKET_HISTORY_SAMPLES:]
+            self.sample_rounds[ticker] = len(self.market_history[ticker])
+            return list(self.market_history[ticker])
 
-        cached_hist = list(self.market_history.get(ticker, []))[-MAX_CACHED_SNAPSHOTS:]
-        cached_pulls = list(tel.get("pull_history") or [])[-MAX_CACHED_SNAPSHOTS:]
-
-        effective_session_date = resolve_effective_session_date(now_ct, latest_trade_ct, tel)
-        session_str = effective_session_date.isoformat()
-
-        prior_session_date = tel.get("session_date")
-        overnight_rollover = bool(prior_session_date and prior_session_date != session_str)
-
-        if overnight_rollover:
-            if tel.get("last_pull") and not tel.get("close_print"):
-                tel["close_print"] = {
-                    "session_date": prior_session_date,
-                    "fetched_at": tel["last_pull"]["fetched_at"],
-                    "trade_time_ct": tel["last_pull"]["trade_time_ct"],
-                    "total_volume": tel["last_pull"]["total_volume"],
-                    "reason": "prior_session_end_in_cache",
-                }
-            tel["session_date"] = session_str
-            tel["open_print"] = None
-            tel["close_print"] = None
-            tel["market_closed"] = False
-            tel["peak_session_volume"] = 0.0
-            tel["peak_close_window_volume"] = 0.0
-        elif not tel.get("session_date"):
-            tel["session_date"] = session_str
-
-        total_vol = float(vol_metrics.get("total_volume", 0.0) or 0.0)
-        active_vol = float(vol_metrics.get("active_volume", 0.0) or 0.0)
-        active_contracts = int(vol_metrics.get("active_contracts", 0) or 0)
-
-        lag_seconds = max(0.0, (now_ct - latest_trade_ct).total_seconds())
-        effective_market_ct = (
-            latest_trade_ct
-            if latest_trade_ct <= now_ct
-            else (now_ct - timedelta(minutes=API_FEED_LAG_MINUTES))
-        )
-        eff_t = effective_market_ct.time()
-        now_t = now_ct.time()
-        in_window = is_within_session_window(now_ct)
-        mass_no_bid = any("NO BID" in w for w in (warnings or []))
-
-        # Gather all cached session volume observations for open/close/overnight calculations
-        session_pulls = [
-            p for p in cached_pulls
-            if p.get("session_date") == session_str and bool(p.get("market_is_open", True))
-        ]
-        prev_pull = session_pulls[-1] if session_pulls else tel.get("last_pull")
-        prev_vol = float(prev_pull.get("total_volume", 0.0) or 0.0) if prev_pull else 0.0
-        vol_delta = total_vol - prev_vol if prev_pull else total_vol
-        vol_ratio = (total_vol / prev_vol) if (prev_pull and prev_vol > 0) else (1.0 if total_vol > 0 else 0.0)
-
-        # Overnight detection from cached points (date gap or >= 14h elapsed between cached entries)
-        overnight_gap_detected = overnight_rollover
-        if not overnight_gap_detected and cached_hist:
-            for item in reversed(cached_hist):
-                if item.get("session_date") and item["session_date"] != session_str:
-                    overnight_gap_detected = True
-                    break
-
-        # Opening print calculation across cached session pulls around/after 08:30 CT
-        all_open_window_vols = [
-            float(p.get("total_volume", 0.0) or 0.0)
-            for p in session_pulls
-            if OPEN_DETECT_START <= time.fromisoformat(p["trade_time_ct"]) <= OPEN_DETECT_END
-        ] if session_pulls else []
-        if OPEN_DETECT_START <= eff_t <= OPEN_DETECT_END and total_vol > 0:
-            all_open_window_vols.append(total_vol)
-
-        if all_open_window_vols and OPEN_DETECT_START <= eff_t <= OPEN_DETECT_END:
-            peak_open_vol = max(all_open_window_vols)
-            if tel.get("open_print") is None or peak_open_vol >= float(tel["open_print"].get("total_volume", 0.0)):
-                tel["open_print"] = {
-                    "session_date": session_str,
-                    "fetched_at": now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"),
-                    "trade_time_ct": effective_market_ct.strftime("%H:%M:%S"),
-                    "total_volume": peak_open_vol,
-                    "stage": "surge_candidate",
-                }
-            if tel.get("open_print") and total_vol < float(tel["open_print"].get("total_volume", total_vol)) * 0.92:
-                tel["open_print"]["stage"] = "confirmed_high_to_low"
-                tel["open_print"]["confirmed_at"] = now_ct.strftime("%H:%M:%S")
-
-        # Closing print & market_is_open calculation across cached session pulls around 15:00 CT
-        close_window_vols = [
-            float(p.get("total_volume", 0.0) or 0.0)
-            for p in session_pulls
-            if CLOSE_DETECT_START <= time.fromisoformat(p["trade_time_ct"]) <= CLOSE_DETECT_END
-        ]
-        if (CLOSE_DETECT_START <= eff_t <= CLOSE_DETECT_END or now_t >= REGULAR_CLOSE_TIME) and total_vol > 0:
-            close_window_vols.append(total_vol)
-
-        peak_close_vol = max(close_window_vols) if close_window_vols else 0.0
-        tel["peak_close_window_volume"] = max(float(tel.get("peak_close_window_volume", 0.0) or 0.0), peak_close_vol)
-        tel["peak_session_volume"] = max(
-            [float(tel.get("peak_session_volume", 0.0) or 0.0), total_vol]
-            + [float(p.get("total_volume", 0.0) or 0.0) for p in session_pulls]
-        )
-
-        # Check cached post-close / late-session volume stall or drop across recent pulls
-        recent_vols = [float(p.get("total_volume", 0.0) or 0.0) for p in session_pulls[-3:]] + [total_vol]
-        stalled_in_cache = False
-        if len(recent_vols) >= 2:
-            diffs = [abs(recent_vols[i] - recent_vols[i - 1]) for i in range(1, len(recent_vols))]
-            stalled_in_cache = all(
-                d <= max(2.0, recent_vols[i - 1] * 0.005) for i, d in enumerate(diffs, start=1)
-            )
-
-        if peak_close_vol > 0 and (CLOSE_DETECT_START <= eff_t <= CLOSE_DETECT_END or now_t >= REGULAR_CLOSE_TIME):
-            if tel.get("close_print") is None or (not tel["close_print"].get("locked") and peak_close_vol >= float(tel["close_print"].get("total_volume", 0.0))):
-                tel["close_print"] = {
-                    "session_date": session_str,
-                    "fetched_at": now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"),
-                    "trade_time_ct": effective_market_ct.strftime("%H:%M:%S"),
-                    "total_volume": peak_close_vol,
-                    "locked": False,
-                }
-            dropped_after_peak = total_vol <= peak_close_vol * 0.96 and len(close_window_vols) >= 2
-            if (dropped_after_peak or (stalled_in_cache and eff_t >= REGULAR_CLOSE_TIME)) and tel.get("close_print"):
-                tel["close_print"]["locked"] = True
-                tel["close_print"]["confirmed_drop_at"] = now_ct.strftime("%H:%M:%S")
-                tel["close_print"]["post_drop_volume"] = total_vol
-
-        # Determine market_is_open strictly from window + session/cache state
-        market_is_open = bool(
-            in_window
-            and now_t >= REGULAR_OPEN_TIME
-            and now_t <= SESSION_END_TIME
-            and not mass_no_bid
-            and not (eff_t >= REGULAR_CLOSE_TIME and stalled_in_cache and (tel.get("close_print") or {}).get("locked"))
-        )
-        tel["market_closed"] = not market_is_open
-
-        print_tag = "OFF_HOURS"
-        if market_is_open:
-            print_tag = "INTRADAY"
-            if tel.get("open_print") and tel["open_print"].get("fetched_at") == now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"):
-                print_tag = "OPENING_PRINT"
-            elif tel.get("close_print") and tel["close_print"].get("fetched_at") == now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"):
-                print_tag = "CLOSING_PRINT"
-
-        current_pull_rec = {
-            "fetched_at": now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"),
-            "trade_time_ct": effective_market_ct.strftime("%H:%M:%S"),
-            "total_volume": total_vol,
-            "active_volume": active_vol,
-            "market_is_open": market_is_open,
-            "print_tag": print_tag,
-        }
-        tel["prev_pull"] = prev_pull
-        tel["last_pull"] = current_pull_rec
-        cached_pulls.append(current_pull_rec)
-        if len(cached_pulls) > MAX_CACHED_SNAPSHOTS:
-            del cached_pulls[:-MAX_CACHED_SNAPSHOTS]
-        tel["pull_history"] = cached_pulls
-
-        has_existing_snapshot = ticker in self.snapshots and bool((self.snapshots.get(ticker) or {}).get("contracts"))
-        overwrite_snapshot = market_is_open or (not has_existing_snapshot)
-
-        active_snap = self.snapshots.get(ticker) if not overwrite_snapshot else None
-        active_session_date = session_str
-        if active_snap and isinstance(active_snap.get("session_info"), dict):
-            active_session_date = active_snap["session_info"].get("session_date") or session_str
-
-        is_current_session = (active_session_date == now_ct.date().isoformat()) and market_is_open
-        session_label = "Current Session" if is_current_session else "Previous Session"
-
-        return {
-            "session_date": session_str,
-            "is_current_session": is_current_session,
-            "session_label": session_label,
-            "market_is_open": market_is_open,
-            "is_off_hours": not market_is_open,
-            "market_closed": not market_is_open,
-            "overnight_gap": overnight_gap_detected,
-            "cached_snapshots_count": len(cached_hist),
-            "print_tag": print_tag,
-            "record_market_data": market_is_open,
-            "overwrite_snapshot": overwrite_snapshot,
-            "effective_market_time_ct": effective_market_ct.strftime("%H:%M:%S"),
-            "api_lag_minutes": round(lag_seconds / 60.0, 1),
-            "total_volume": total_vol,
-            "active_volume": active_vol,
-            "vol_delta": round(vol_delta, 1),
-            "open_print": tel.get("open_print"),
-            "close_print": tel.get("close_print"),
-        }
-
-    def record_market_snapshot(
-        self,
-        ticker,
-        sample_round,
-        underlying_price,
-        vol_insights,
-        timestamp_str=None,
-        session_info=None,
-        market_is_open: bool = True,
-    ):
-        now_ct = datetime.now(CENTRAL_TZ)
-        ts = timestamp_str or now_ct.strftime("%H:%M:%S")
+        ts = timestamp_str or datetime.now(ET_ZONE).strftime("%H:%M:%S")
+        rec_iso = recorded_at_iso or datetime.now(ET_ZONE).isoformat()
         spot_val = (
             round(float(underlying_price), 2)
             if underlying_price is not None and math.isfinite(underlying_price) and underlying_price > 0
             else None
         )
+        next_round = len(existing) + 1
         entry = {
-            "round": sample_round,
+            "round": next_round,
             "timestamp": ts,
-            "session_date": (session_info or {}).get("session_date"),
-            "market_is_open": bool(market_is_open),
-            "print_tag": (session_info or {}).get("print_tag", "INTRADAY" if market_is_open else "OFF_HOURS"),
+            "recorded_at": rec_iso,
+            "is_market_open": True,
             "spot": spot_val,
             "bias": vol_insights.get("map_bias", "Neutral"),
             "score": float(vol_insights.get("map_bias_score", 0.0) or 0.0),
@@ -1389,22 +884,18 @@ class DashboardState:
             "iv_hv_ratio": vol_insights.get("iv_hv_ratio"),
             "total_weighted_vol": vol_insights.get("total_weighted_vol", 0.0),
         }
-        hist = self.market_history.setdefault(ticker, [])
-        hist.append(entry)
-        if len(hist) > MAX_CACHED_SNAPSHOTS:
-            del hist[:-MAX_CACHED_SNAPSHOTS]
-        self.sample_rounds[ticker] = max(int(self.sample_rounds.get(ticker, 0) or 0), len(hist))
-        return list(hist)
+        existing.append(entry)
+        if len(existing) > MAX_MARKET_HISTORY_SAMPLES:
+            del existing[:-MAX_MARKET_HISTORY_SAMPLES]
+        for idx, item in enumerate(existing, start=1):
+            item["round"] = idx
+        self.market_history[ticker] = existing
+        self.sample_rounds[ticker] = len(existing)
+        return list(existing)
 
-    def get_cumulative_round(self, ticker, advance: bool = False) -> int:
-        hist_len = len(self.market_history.get(ticker, []))
-        prev_round = int(self.sample_rounds.get(ticker, 0) or 0)
-        base = max(prev_round, hist_len)
-        if advance:
-            next_val = min(MAX_CACHED_SNAPSHOTS, base + 1) if hist_len >= MAX_CACHED_SNAPSHOTS else (base + 1)
-            self.sample_rounds[ticker] = next_val
-            return next_val
-        self.sample_rounds[ticker] = max(1, base) if (prev_round > 0 or hist_len > 0) else 0
+    def increment_sample_round(self, ticker):
+        current_len = len([e for e in self.market_history.get(ticker, []) if is_market_history_entry_open(e)])
+        self.sample_rounds[ticker] = current_len + 1
         return self.sample_rounds[ticker]
 
     def set_snapshot(self, ticker, snapshot_obj):
@@ -1414,8 +905,8 @@ class DashboardState:
 GLOBAL_STATE = None
 
 
-def print_minutely_data(ticker, underlying_price, full_df, filtered_df, vol_insights, sample_round, session_info=None):
-    ts = datetime.now(CENTRAL_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
+def print_minutely_data(ticker, underlying_price, full_df, filtered_df, vol_insights, sample_round, market_open):
+    ts = datetime.now(ET_ZONE).strftime("%Y-%m-%d %H:%M:%S %Z")
     px_str = f"${underlying_price:.2f}" if underlying_price is not None and not math.isnan(underlying_price) else "N/A"
     hv = vol_insights.get("current_30d_hv")
     iv = vol_insights.get("atm_iv")
@@ -1432,21 +923,20 @@ def print_minutely_data(ticker, underlying_price, full_df, filtered_df, vol_insi
     iv_str = f"{iv:.1f}%" if iv is not None else "N/A"
     ratio_str = f"{ratio:.2f}" if ratio is not None else "N/A"
     cvol_str = f"{call_vol:.1f}%" if call_vol is not None else "N/A"
-
-    s_info = session_info or {}
-    s_label = s_info.get("session_label", "Current Session")
-    p_tag = s_info.get("print_tag", "INTRADAY")
-    open_flag = "OPEN" if s_info.get("market_is_open", True) else "CLOSED"
+    mode_tag = "MKT-OPEN" if market_open else "OFF-MKT(NO-APPEND)"
 
     print(
-        f"  [Snapshot | #{sample_round} @ {ts}] {ticker} [{s_label} | {p_tag} | {open_flag}]: "
+        f"  [Snapshot {mode_tag} | #{sample_round}/{MAX_MARKET_HISTORY_SAMPLES} @ {ts}] {ticker}: "
         f"Spot={px_str} | Contracts={len(full_df)} (Filtered={len(filtered_df)}) | "
-        f"OpenAvgSpread={mean_spread} | CallVol={cvol_str} | 30dHV={hv_str} | ATM_IV={iv_str} | "
+        f"AvgSpread={mean_spread} | CallVol={cvol_str} | 30dHV={hv_str} | ATM_IV={iv_str} | "
         f"IV/HV={ratio_str} | Bias={bias} ({score:+.2f})"
     )
 
 
 def scan_and_cache_ticker(ticker, config):
+    now_et = datetime.now(ET_ZONE)
+    market_open = is_us_market_open(now_et)
+
     tk = yf.Ticker(ticker)
     underlying_price = get_current_price(tk)
     if underlying_price is None or not math.isfinite(underlying_price) or underlying_price <= 0:
@@ -1456,8 +946,7 @@ def scan_and_cache_ticker(ticker, config):
     if not expirations:
         raise RuntimeError(f"No options expirations returned for {ticker}.")
 
-    now_ct = datetime.now(CENTRAL_TZ)
-    cutoff = now_ct.date() + timedelta(days=365)
+    cutoff = date.today() + timedelta(days=365)
     valid_exps = []
     for e in expirations:
         try:
@@ -1471,33 +960,22 @@ def scan_and_cache_ticker(ticker, config):
         raise RuntimeError(f"No expirations within 365 days for {ticker}.")
 
     all_dfs = []
+    now_ts = datetime.now()
+
     for exp in valid_exps:
         chain = fetch_one_expiration_raw(tk, exp)
         if chain is None:
             continue
 
-        calls_df = add_computed_metrics(chain.calls, "Call", exp, underlying_price, now_ct)
-        puts_df = add_computed_metrics(chain.puts, "Put", exp, underlying_price, now_ct)
+        calls_df = add_computed_metrics(chain.calls, "Call", exp, underlying_price, now_ts)
+        puts_df = add_computed_metrics(chain.puts, "Put", exp, underlying_price, now_ts)
         exp_df = pd.concat([calls_df, puts_df], ignore_index=True)
-
-        if not exp_df.empty:
-            bid_s = pd.to_numeric(exp_df.get("bid"), errors="coerce")
-            ask_s = pd.to_numeric(exp_df.get("ask"), errors="coerce")
-            last_s = pd.to_numeric(exp_df.get("lastPrice"), errors="coerce")
-            two_sided = bid_s.notna() & ask_s.notna() & (bid_s > 0) & (ask_s > 0) & (ask_s >= bid_s)
-            ref_price = ((bid_s + ask_s) / 2.0).where(two_sided, last_s)
-            price_ok = ref_price.notna()
-            if config.min_premium is not None:
-                price_ok &= ref_price >= config.min_premium
-            if config.max_premium is not None:
-                price_ok &= ref_price <= config.max_premium
-            exp_df = exp_df[price_ok].copy()
 
         if not exp_df.empty:
             all_dfs.append(exp_df)
 
         if config.delay and config.delay > 0:
-            pytime.sleep(config.delay)
+            time.sleep(config.delay)
 
     if not all_dfs:
         raise RuntimeError(f"No option chain rows retrieved across expirations for {ticker}.")
@@ -1510,90 +988,43 @@ def scan_and_cache_ticker(ticker, config):
     if (valid_strikes > 0).sum() == 0:
         raise RuntimeError(f"All option strikes invalid for {ticker}.")
 
-    warnings = assess_snapshot_quality(full_df)
-    vol_metrics = _compute_chain_volume_metrics(full_df)
-    latest_trade_ct = _extract_latest_trade_ct(full_df, now_ct)
-
-    default_open = is_within_session_window(now_ct) and now_ct.time() >= REGULAR_OPEN_TIME
-    session_info = (
-        GLOBAL_STATE.evaluate_session_and_prints(ticker, now_ct, latest_trade_ct, vol_metrics, warnings)
-        if GLOBAL_STATE
-        else {
-            "session_date": now_ct.date().isoformat(),
-            "is_current_session": default_open,
-            "session_label": "Current Session" if default_open else "Previous Session",
-            "market_is_open": default_open,
-            "is_off_hours": not default_open,
-            "market_closed": not default_open,
-            "print_tag": "INTRADAY" if default_open else "OFF_HOURS",
-            "record_market_data": default_open,
-            "overwrite_snapshot": True,
-        }
-    )
-
-    market_is_open = bool(session_info.get("market_is_open", False))
-    full_df = attach_average_spread(
-        full_df, GLOBAL_STATE, ticker, sample_dt_ct=now_ct, market_is_open=market_is_open
-    )
+    full_df = attach_average_spread(full_df, GLOBAL_STATE, ticker)
     filtered_df = apply_filters(full_df, config)
+    warnings = assess_snapshot_quality(full_df)
     vol_insights = get_volatility_insights(tk, full_df, underlying_price)
 
-    sample_round = GLOBAL_STATE.get_cumulative_round(ticker, advance=market_is_open) if GLOBAL_STATE else 1
+    if not market_open:
+        warnings = list(warnings) + [
+            "Outside regular US market hours (9:30 AM - 4:00 PM ET): off-market snapshots are excluded from market-open history."
+        ]
+
     if GLOBAL_STATE:
-        if market_is_open:
-            GLOBAL_STATE.record_market_snapshot(
-                ticker,
-                sample_round,
-                underlying_price,
-                vol_insights,
-                timestamp_str=now_ct.strftime("%H:%M:%S"),
-                session_info=session_info,
-                market_is_open=True,
-            )
-        else:
-            sample_round = max(1, GLOBAL_STATE.get_cumulative_round(ticker, advance=False))
+        hist = GLOBAL_STATE.record_market_snapshot(
+            ticker,
+            sample_round=0,
+            underlying_price=underlying_price,
+            vol_insights=vol_insights,
+            timestamp_str=now_et.strftime("%H:%M:%S"),
+            recorded_at_iso=now_et.isoformat(),
+            market_open=market_open,
+        )
+        sample_round = len(hist)
+        snap_obj = serialize_ticker_snapshot(
+            ticker,
+            underlying_price,
+            full_df,
+            filtered_df,
+            warnings,
+            vol_insights,
+            sample_round,
+            now_et.strftime("%Y-%m-%d %H:%M:%S %Z"),
+            market_open=market_open,
+        )
+        GLOBAL_STATE.set_snapshot(ticker, snap_obj)
+    else:
+        sample_round = 1 if market_open else 0
 
-        if session_info.get("overwrite_snapshot", True):
-            all_tk_entries = [
-                e
-                for clist in GLOBAL_STATE.spread_history.get(ticker, {}).values()
-                for e in clist
-            ]
-            _, spread_meta = select_session_spread_samples(all_tk_entries, now_ct=now_ct)
-            snap_obj = serialize_ticker_snapshot(
-                ticker,
-                underlying_price,
-                full_df,
-                filtered_df,
-                warnings,
-                vol_insights,
-                sample_round,
-                now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"),
-                spread_session_meta=spread_meta,
-                session_meta=session_info,
-            )
-            GLOBAL_STATE.set_snapshot(ticker, snap_obj)
-        else:
-            existing_snap = GLOBAL_STATE.snapshots.get(ticker)
-            if isinstance(existing_snap, dict):
-                existing_snap["sample_rounds"] = sample_round
-                existing_snap["refresh_count"] = sample_round
-                existing_snap["session_info"] = {
-                    **(existing_snap.get("session_info") or {}),
-                    "is_current_session": False,
-                    "session_label": "Previous Session",
-                    "market_is_open": False,
-                    "is_off_hours": True,
-                    "market_closed": True,
-                    "last_checked_at": now_ct.strftime("%Y-%m-%d %H:%M:%S %Z"),
-                    "open_print": session_info.get("open_print"),
-                    "close_print": session_info.get("close_print"),
-                }
-                GLOBAL_STATE.set_snapshot(ticker, existing_snap)
-
-    print_minutely_data(
-        ticker, underlying_price, full_df, filtered_df, vol_insights, sample_round, session_info=session_info
-    )
+    print_minutely_data(ticker, underlying_price, full_df, filtered_df, vol_insights, sample_round, market_open)
     return True
 
 
@@ -1615,7 +1046,7 @@ def refresh_ticker_with_retry(ticker, config, max_attempts_before_log=3):
                     f"after {attempt} failed attempt(s)."
                 )
                 return False
-            pytime.sleep(RETRY_DELAY_SECONDS)
+            time.sleep(RETRY_DELAY_SECONDS)
 
 
 def build_index_page(out_dir: Path, watchlist: list):
@@ -1687,36 +1118,6 @@ def build_index_page(out_dir: Path, watchlist: list):
             margin-left: auto;
             font-size: 0.82em;
             color: #475569;
-        }
-        .header-row {
-            display: flex;
-            align-items: flex-start;
-            justify-content: space-between;
-            gap: 16px;
-            flex-wrap: wrap;
-        }
-        .session-badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 8px;
-            padding: 7px 14px;
-            border-radius: 999px;
-            font-size: 0.84em;
-            font-weight: 700;
-            letter-spacing: 0.02em;
-            border: 1px solid #cbd5e1;
-            background: #f1f5f9;
-            color: #334155;
-        }
-        .session-badge.current-session {
-            background: #dcfce7;
-            border-color: #16a34a;
-            color: #166534;
-        }
-        .session-badge.previous-session {
-            background: #fef3c7;
-            border-color: #d97706;
-            color: #92400e;
         }
         h1 {
             font-size: 1.6em;
@@ -1837,15 +1238,37 @@ def build_index_page(out_dir: Path, watchlist: list):
             margin: 10px 0 8px;
             line-height: 1.5;
         }
-        .chart-story-caption {
+        .session-panel {
+            background: white;
+            border: 1px solid #e2e4e8;
+            border-radius: 8px;
+            padding: 12px 16px;
+            margin: 10px 0 14px;
+        }
+        .session-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 8px;
+            font-size: 0.9em;
+        }
+        .session-badge {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-weight: 700;
+            background: #eff6ff;
+            color: #1d4ed8;
+            border: 1px solid #bfdbfe;
+            padding: 2px 8px;
+            border-radius: 999px;
             font-size: 0.85em;
-            color: #334155;
-            background: #f8fafc;
+        }
+        .session-table-wrap {
+            max-height: 220px;
+            overflow: auto;
             border: 1px solid #e2e4e8;
             border-radius: 6px;
-            padding: 8px 12px;
-            margin: 6px 4px 2px;
-            line-height: 1.45;
         }
         .chart-box {
             background: white;
@@ -2001,9 +1424,8 @@ def build_index_page(out_dir: Path, watchlist: list):
     <div class="header-row">
         <div>
             <h1 id="dashboard-title">Options Scanner Dashboard</h1>
-            <div class="meta" id="dashboard-meta">Loading latest background snapshot...</div>
+            <div class="meta" id="dashboard-meta">Loading latest market-open snapshot...</div>
         </div>
-        <div class="session-badge previous-session" id="session-badge">Session: Checking...</div>
     </div>
 
     <div id="ticker-notice" class="notice-bar"></div>
@@ -2050,21 +1472,48 @@ def build_index_page(out_dir: Path, watchlist: list):
         <div class="stat-box"><div class="label">Puts</div><div class="value" id="stat-puts">0</div></div>
     </div>
 
-    <h2>Tale of the Tape &amp; Market Interpretation Trend (Open-Market Snapshots)</h2>
-    <div class="story-banner" id="story-banner"><strong>Tale of the Tape:</strong> Waiting for open-market cached snapshots...</div>
-    <div class="chart-box">
-        <div id="chart-story" style="width: 100%; height: 760px;"></div>
-        <div class="chart-story-caption" id="caption-story"><strong>Chart Story:</strong> Awaiting open-market history...</div>
+    <h2>Session Breakdown</h2>
+    <div class="session-panel" id="session-breakdown">
+        <div class="session-header">
+            <div>
+                <strong>Market-Open Window:</strong>
+                <span class="session-badge" id="session-snapshot-counter">snapshot 0/80</span>
+                <span id="session-window-summary" style="color:#475569; margin-left:6px;">Showing all available market-open snapshots (off-market stripped).</span>
+            </div>
+            <div id="session-market-status" style="font-size:0.84em; color:#475569;"></div>
+        </div>
+        <div class="session-table-wrap">
+            <table class="data-table" id="session-breakdown-table">
+                <thead>
+                    <tr>
+                        <th>#</th>
+                        <th>Time (ET)</th>
+                        <th>Spot</th>
+                        <th>Bias</th>
+                        <th>Score</th>
+                        <th>Call Vol %</th>
+                        <th>Skew %</th>
+                        <th>ATM IV %</th>
+                        <th>Drivers</th>
+                    </tr>
+                </thead>
+                <tbody id="session-breakdown-tbody"></tbody>
+            </table>
+        </div>
     </div>
 
-    <h2>Liquidity Map &amp; Implied Volatility Smile</h2>
+    <h2>Order Flow Story &amp; Market Interpretation Trend</h2>
+    <div class="story-banner" id="story-banner"><strong>Order Flow Story:</strong> Waiting for market-open history...</div>
+    <div class="chart-box">
+        <div id="chart-story" style="width: 100%; height: 760px;"></div>
+    </div>
+
+    <h2>Liquidity Map &amp; Implied Volatility by Expiration</h2>
     <div class="chart-box">
         <div id="chart-liquidity" style="width: 100%; height: 420px;"></div>
-        <div class="chart-story-caption" id="caption-liquidity"><strong>Liquidity Map Story:</strong> Awaiting open-market contract flow...</div>
     </div>
     <div class="chart-box">
         <div id="chart-iv" style="width: 100%; height: 420px;"></div>
-        <div class="chart-story-caption" id="caption-iv"><strong>Volatility Smile Story:</strong> Awaiting IV term structure...</div>
     </div>
 
     <h2>Filtered Option Contracts</h2>
@@ -2123,7 +1572,7 @@ def build_index_page(out_dir: Path, watchlist: list):
         <div class="filter-count" id="filter-count">0 matching contracts</div>
     </div>
 
-    <div class="note">Click any table header to sort. GitHub Actions scans M–F 08:15–15:30 CT every 15 minutes (up to 80 cached snapshots); spread samples are recorded and averaged only when market_is_open is True, and the tale of the tape &amp; trend charts plot open-market snapshots. Delta &amp; Theta show Yahoo Greeks when available or compute them when missing, shading mildly more orange on a 0&ndash;80 scale each time Greeks are calculated while keeping text legible. Red rows highlight no-bid, stale, or below-intrinsic quotes.</div>
+    <div class="note">Click any table header to sort. Avg Spread% averages clean spread% samples across snapshots (hover cell for sample count). Red rows highlight no-bid, stale, or below-intrinsic quotes.</div>
     <div class="table-wrap">
         <table class="data-table" id="scan-results-table" data-sort-col="" data-sort-dir="">
             <thead>
@@ -2153,8 +1602,9 @@ def build_index_page(out_dir: Path, watchlist: list):
     </div>
 
     <script>
+        const MAX_MARKET_SNAPSHOTS = 80;
         let SNAPSHOT_PAYLOAD = { updated_at: null, watchlist: [], tickers: {} };
-        let STATE_PAYLOAD = { saved_at: null, sample_rounds: {}, market_history: {}, spread_history: {}, session_telemetry: {} };
+        let STATE_PAYLOAD = { saved_at: null, sample_rounds: {}, market_history: {}, spread_history: {} };
         let ACTIVE_TICKER = null;
 
         function getWatchlist() {
@@ -2172,11 +1622,35 @@ def build_index_page(out_dir: Path, watchlist: list):
             return merged;
         }
 
-        function getOpenMarketHistory(history) {
-            if (!Array.isArray(history)) return [];
-            return history
-                .filter(h => h && h.market_is_open !== false && h.print_tag !== "OFF_HOURS")
-                .slice(-80);
+        function isMarketOpenEntry(entry) {
+            if (!entry || typeof entry !== "object") return false;
+            if (entry.is_market_open === false) return false;
+            const rawDt = entry.recorded_at || entry.fetched_at;
+            if (rawDt) {
+                const dt = new Date(rawDt);
+                if (!Number.isNaN(dt.getTime())) {
+                    const parts = new Intl.DateTimeFormat("en-US", {
+                        timeZone: "America/New_York",
+                        weekday: "short",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                        hour12: false
+                    }).formatToParts(dt);
+                    const map = {};
+                    for (const p of parts) map[p.type] = p.value;
+                    if (map.weekday === "Sat" || map.weekday === "Sun") return false;
+                    const mins = Number(map.hour) * 60 + Number(map.minute);
+                    return mins >= (9 * 60 + 30) && mins <= (16 * 60);
+                }
+            }
+            return entry.is_market_open !== false;
+        }
+
+        function getMarketOpenHistory(ticker) {
+            const raw = (STATE_PAYLOAD.market_history || {})[ticker] || [];
+            if (!Array.isArray(raw)) return [];
+            const filtered = raw.filter(isMarketOpenEntry);
+            return filtered.slice(-MAX_MARKET_SNAPSHOTS);
         }
 
         function populateWatchlistControls(selectedTicker) {
@@ -2244,22 +1718,72 @@ def build_index_page(out_dir: Path, watchlist: list):
             return pct ? `${n.toFixed(dec)}%` : n.toFixed(dec);
         }
 
-        function summarizeNarrative(openHistory, snap) {
-            const sInfo = (snap && snap.session_info) ? snap.session_info : {};
-            const sessionPrefix = sInfo.is_current_session
-                ? "Current open-market tape: "
-                : `Continuing from latest open-market prints (${escapeHtml(sInfo.session_date || "prior open session")}): `;
+        function renderSessionBreakdown(ticker, snap, history) {
+            const cap = Number(snap?.max_market_snapshots || SNAPSHOT_PAYLOAD.max_market_snapshots || MAX_MARKET_SNAPSHOTS);
+            const count = Array.isArray(history) ? history.length : 0;
+            const counterEl = document.getElementById("session-snapshot-counter");
+            const winEl = document.getElementById("session-window-summary");
+            const statusEl = document.getElementById("session-market-status");
+            const tbody = document.getElementById("session-breakdown-tbody");
 
-            if (!openHistory || openHistory.length === 0) {
-                return sessionPrefix + "Awaiting open-market cached snapshots (M–F 08:15–15:30 CT) to build the tale of the tape.";
+            if (counterEl) {
+                counterEl.textContent = `snapshot ${count}/${cap}`;
             }
-            const first = openHistory[0];
-            const latest = openHistory[openHistory.length - 1];
-            const n = openHistory.length;
 
-            const spanLabel = (first.session_date && latest.session_date && first.session_date !== latest.session_date)
-                ? `${first.session_date} ${first.timestamp} &ndash; ${latest.session_date} ${latest.timestamp}`
-                : `${first.timestamp} &ndash; ${latest.timestamp}`;
+            if (!history || history.length === 0) {
+                if (winEl) {
+                    winEl.textContent = `0 market-open snapshots recorded yet (rolling cap: ${cap}; off-market entries stripped).`;
+                }
+                if (statusEl) {
+                    statusEl.textContent = "Regular hours: Mon-Fri 9:30 AM - 4:00 PM ET";
+                }
+                if (tbody) {
+                    tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; color:#64748b;">No market-open snapshots recorded for ${escapeHtml(ticker)} yet.</td></tr>`;
+                }
+                return;
+            }
+
+            const first = history[0];
+            const latest = history[history.length - 1];
+            if (winEl) {
+                winEl.textContent = `Showing all ${count} available market-open snapshot(s) (${first.timestamp} -> ${latest.timestamp}; rolling cap ${cap}, off-market stripped).`;
+            }
+            if (statusEl) {
+                const openFlag = snap?.is_market_open === false ? "Latest pull: Off-Market (excluded from history)" : "Market-open filtered";
+                statusEl.textContent = openFlag;
+            }
+
+            if (tbody) {
+                const newestFirst = [...history].reverse();
+                tbody.innerHTML = newestFirst.map((h, idx) => {
+                    const num = history.length - idx;
+                    const spotTxt = (h.spot !== null && h.spot !== undefined) ? `$${Number(h.spot).toFixed(2)}` : "-";
+                    const scoreTxt = `${Number(h.score || 0) >= 0 ? "+" : ""}${Number(h.score || 0).toFixed(2)}`;
+                    const cvolTxt = (h.call_vol_share !== null && h.call_vol_share !== undefined) ? `${Number(h.call_vol_share).toFixed(1)}%` : "-";
+                    const skewTxt = (h.skew_diff_pct !== null && h.skew_diff_pct !== undefined) ? `${Number(h.skew_diff_pct) >= 0 ? "+" : ""}${Number(h.skew_diff_pct).toFixed(2)}%` : "-";
+                    const ivTxt = (h.atm_iv !== null && h.atm_iv !== undefined) ? `${Number(h.atm_iv).toFixed(1)}%` : "-";
+                    return `<tr>
+                        <td>${num}/${cap}</td>
+                        <td>${escapeHtml(h.timestamp || "-")}</td>
+                        <td>${spotTxt}</td>
+                        <td>${escapeHtml(h.bias || "Neutral")}</td>
+                        <td>${scoreTxt}</td>
+                        <td>${cvolTxt}</td>
+                        <td>${skewTxt}</td>
+                        <td>${ivTxt}</td>
+                        <td style="text-align:left; white-space:normal;">${escapeHtml(h.summary || "")}</td>
+                    </tr>`;
+                }).join("");
+            }
+        }
+
+        function summarizeNarrative(history, cap = MAX_MARKET_SNAPSHOTS) {
+            if (!history || history.length === 0) {
+                return `Awaiting market-open snapshots (0/${cap}) to build the order-flow narrative.`;
+            }
+            const first = history[0];
+            const latest = history[history.length - 1];
+            const n = history.length;
 
             if (n === 1) {
                 const volTxt = (latest.call_vol_share !== null && latest.call_vol_share !== undefined)
@@ -2268,7 +1792,7 @@ def build_index_page(out_dir: Path, watchlist: list):
                 const skewTxt = (latest.skew_diff_pct !== null && latest.skew_diff_pct !== undefined)
                     ? `Put-Call IV skew stands at ${Number(latest.skew_diff_pct) >= 0 ? "+" : ""}${Number(latest.skew_diff_pct).toFixed(2)}%`
                     : "IV skew is flat";
-                return `${sessionPrefix}Anchor open print (#${latest.round} at ${spanLabel}): Bias is <strong>${escapeHtml(latest.bias)}</strong> (score ${Number(latest.score) >= 0 ? "+" : ""}${Number(latest.score).toFixed(2)}; neutral zone -0.35 to +0.35). ${volTxt}; ${skewTxt}.`;
+                return `Showing all available market-open data (<strong>snapshot 1/${cap}</strong> at ${latest.timestamp}): Bias is <strong>${escapeHtml(latest.bias)}</strong> (score ${Number(latest.score) >= 0 ? "+" : ""}${Number(latest.score).toFixed(2)}; yellow neutral zone is -0.35 to +0.35). ${volTxt}; ${skewTxt}. Additional market-open runs will extend the tape and trend.`;
             }
 
             const delta = Number(latest.score) - Number(first.score);
@@ -2281,27 +1805,27 @@ def build_index_page(out_dir: Path, watchlist: list):
 
             const flips = [];
             for (let i = 1; i < n; i++) {
-                if (openHistory[i].bias !== openHistory[i - 1].bias) {
-                    flips.push(`${openHistory[i - 1].bias}&rarr;${openHistory[i].bias} @ ${openHistory[i].timestamp}`);
+                if (history[i].bias !== history[i - 1].bias) {
+                    flips.push(`${history[i - 1].bias}&rarr;${history[i].bias} @ ${history[i].timestamp}`);
                 }
             }
             const flipTxt = flips.length > 0
                 ? ` Regime shifts: ${flips.join(", ")}.`
-                : ` Regime remained <strong>${escapeHtml(latest.bias)}</strong> across all ${n} cached open-market snapshots.`;
+                : ` Regime remained <strong>${escapeHtml(latest.bias)}</strong> across all ${n} available snapshots.`;
 
             let volTxt = "";
             if (first.call_vol_share !== null && latest.call_vol_share !== null) {
                 const dv = Number(latest.call_vol_share) - Number(first.call_vol_share);
-                volTxt = ` Call volume flow moved ${Number(first.call_vol_share).toFixed(1)}% &rarr; ${Number(latest.call_vol_share).toFixed(1)}% (${dv >= 0 ? "+" : ""}${dv.toFixed(1)} pts).`;
+                volTxt = ` Call volume flow moved ${Number(first.call_vol_share).toFixed(1)}% &rarr; ${Number(latest.call_vol_share).toFixed(1)}% (${dv >= 0 ? "+" : ""}${dv.toFixed(1)}%).`;
             }
 
             let spotTxt = "";
             if (first.spot && latest.spot && Number(first.spot) > 0) {
                 const dpPct = ((Number(latest.spot) - Number(first.spot)) / Number(first.spot)) * 100.0;
-                spotTxt = ` Spot moved $${Number(first.spot).toFixed(2)} &rarr; $${Number(latest.spot).toFixed(2)} (${dpPct >= 0 ? "+" : ""}${dpPct.toFixed(2)}%).`;
+                spotTxt = ` Underlying moved $${Number(first.spot).toFixed(2)} &rarr; $${Number(latest.spot).toFixed(2)} (${dpPct >= 0 ? "+" : ""}${dpPct.toFixed(2)}%).`;
             }
 
-            return `${sessionPrefix}Across <strong>${n}</strong> cached open-market snapshots (${spanLabel}), order-flow bias ${trend}.${flipTxt}${volTxt}${spotTxt}`;
+            return `Across all <strong>${n}/${cap}</strong> available market-open snapshots (${first.timestamp} &ndash; ${latest.timestamp}), composite order-flow bias ${trend}.${flipTxt}${volTxt}${spotTxt}`;
         }
 
         function computeDeltas(values) {
@@ -2326,41 +1850,32 @@ def build_index_page(out_dir: Path, watchlist: list):
             return [-bound, bound];
         }
 
-        function renderTickerCharts(ticker, snap, openHistory) {
+        function renderTickerCharts(ticker, snap, history) {
             const storyEl = document.getElementById("chart-story");
             const liqEl = document.getElementById("chart-liquidity");
             const ivEl = document.getElementById("chart-iv");
-            const capStory = document.getElementById("caption-story");
-            const capLiq = document.getElementById("caption-liquidity");
-            const capIv = document.getElementById("caption-iv");
 
-            const sInfo = (snap && snap.session_info) ? snap.session_info : {};
-            const sessionTag = sInfo.is_current_session ? "Open Market" : `Latest Open Cache (${sInfo.session_date || "prior"})`;
-
-            if (!openHistory || openHistory.length === 0) {
+            if (!history || history.length === 0) {
                 Plotly.purge(storyEl);
-                storyEl.innerHTML = "<p style='padding:12px;'>No open-market snapshot history recorded yet.</p>";
-                if (capStory) capStory.innerHTML = "<strong>Chart Story:</strong> No open-market history recorded yet.";
+                storyEl.innerHTML = "<p style='padding:12px;'>No market-open interpretation history recorded yet.</p>";
             } else {
-                const multiDay = new Set(openHistory.map(h => h.session_date).filter(Boolean)).size > 1;
-                const times = openHistory.map(h => multiDay && h.session_date ? `${h.session_date.slice(5)} ${h.timestamp}` : h.timestamp);
-                const rounds = openHistory.map(h => h.round);
-                const scores = openHistory.map(h => h.score);
-                const biases = openHistory.map(h => h.bias);
-                const summaries = openHistory.map(h => h.summary || "");
-                const printTags = openHistory.map(h => h.print_tag || "INTRADAY");
-                const spots = openHistory.map(h => h.spot);
-                const callVols = openHistory.map(h => h.call_vol_share);
-                const callOis = openHistory.map(h => h.call_oi_share);
+                const times = history.map(h => h.timestamp);
+                const rounds = history.map((_, idx) => idx + 1);
+                const scores = history.map(h => h.score);
+                const biases = history.map(h => h.bias);
+                const summaries = history.map(h => h.summary || "");
+                const spots = history.map(h => h.spot);
+                const callVols = history.map(h => h.call_vol_share);
+                const callOis = history.map(h => h.call_oi_share);
                 const dCallVols = computeDeltas(callVols);
                 const dCallOis = computeDeltas(callOis);
-                const skews = openHistory.map(h => h.skew_diff_pct);
-                const slopes = openHistory.map(h => h.iv_slope_pct);
-                const atmIvs = openHistory.map(h => h.atm_iv);
+                const skews = history.map(h => h.skew_diff_pct);
+                const slopes = history.map(h => h.iv_slope_pct);
+                const atmIvs = history.map(h => h.atm_iv);
 
                 const markerColors = biases.map(b => b === "Bullish" ? "#16a34a" : (b === "Bearish" ? "#dc2626" : "#ca8a04"));
                 const hoverStory = rounds.map((r, i) =>
-                    `<b>Open Snapshot #${r} (${times[i]} · ${printTags[i]})</b><br>Regime: <b>${biases[i]}</b> (Score: ${scores[i] >= 0 ? "+" : ""}${Number(scores[i]).toFixed(2)})<br>Drivers: ${escapeHtml(summaries[i])}`
+                    `<b>Market-Open #${r}/${MAX_MARKET_SNAPSHOTS} (${times[i]})</b><br>Regime: <b>${biases[i]}</b> (Score: ${scores[i] >= 0 ? "+" : ""}${Number(scores[i]).toFixed(2)})<br>Drivers: ${escapeHtml(summaries[i])}`
                 );
 
                 const traces = [
@@ -2408,16 +1923,13 @@ def build_index_page(out_dir: Path, watchlist: list):
                 ];
 
                 const flowRange = symmetricRange([dCallVols, dCallOis], 5.0, 0.30);
-                const latestPt = openHistory[openHistory.length - 1];
-                const lastTag = latestPt.print_tag && latestPt.print_tag !== "INTRADAY" ? ` · Print: ${latestPt.print_tag}` : "";
-
                 const layout = {
                     template: "plotly_white",
                     height: 760,
                     hovermode: "x unified",
                     legend: { orientation: "h", yanchor: "bottom", y: 1.03, xanchor: "left", x: 0 },
                     margin: { l: 60, r: 60, t: 75, b: 50 },
-                    xaxis: { title: `Open-Market Snapshot Timestamp (CT) · ${openHistory.length}/80 cached${lastTag}`, anchor: "y4", showgrid: true },
+                    xaxis: { title: "Market-Open Sample Timestamp (ET)", anchor: "y4", showgrid: true },
                     yaxis:  { title: "Bias Score", range: [-2.4, 2.4], domain: [0.64, 1.0] },
                     yaxis2: { title: "Spot ($)", overlaying: "y", side: "right", showgrid: false },
                     yaxis3: { title: "Δ Flow (pts)", range: flowRange, zeroline: false, domain: [0.33, 0.57] },
@@ -2434,15 +1946,12 @@ def build_index_page(out_dir: Path, watchlist: list):
                         { type: "line", xref: "paper", yref: "y4", x0: 0, x1: 1, y0: 0.0, y1: 0.0, line: { color: "#94a3b8", width: 1, dash: "dot" } }
                     ],
                     annotations: [
-                        { text: `${ticker} Bias Score vs. Spot (${sessionTag}) — ${escapeHtml(latestPt.bias)} (${Number(latestPt.score) >= 0 ? "+" : ""}${Number(latestPt.score).toFixed(2)})`, xref: "paper", yref: "paper", x: 0.5, y: 1.025, showarrow: false, font: { size: 13, color: "#1a1a1a" } },
-                        { text: "Liquidity-Weighted Order Flow Shift (Δ vs. First Cached Open Print)", xref: "paper", yref: "paper", x: 0.5, y: 0.595, showarrow: false, font: { size: 13, color: "#1a1a1a" } },
+                        { text: `${ticker} Composite Order-Flow Bias Score vs. Spot Price (Yellow Strip = -0.35 to +0.35)`, xref: "paper", yref: "paper", x: 0.5, y: 1.025, showarrow: false, font: { size: 13, color: "#1a1a1a" } },
+                        { text: "Liquidity-Weighted Order Flow Shift (Δ vs. First Market-Open Sample — High Sensitivity)", xref: "paper", yref: "paper", x: 0.5, y: 0.595, showarrow: false, font: { size: 13, color: "#1a1a1a" } },
                         { text: "Volatility Structure (Put-Call IV Skew %, Term Slope % & ATM IV %)", xref: "paper", yref: "paper", x: 0.5, y: 0.275, showarrow: false, font: { size: 13, color: "#1a1a1a" } }
                     ]
                 };
                 Plotly.newPlot(storyEl, traces, layout, { responsive: true });
-                if (capStory) {
-                    capStory.innerHTML = `<strong>Chart Story (${openHistory.length} cached open snapshots):</strong> Latest open print at <strong>${escapeHtml(latestPt.timestamp)}</strong> shows <strong>${escapeHtml(latestPt.bias)}</strong> bias (${Number(latestPt.score) >= 0 ? "+" : ""}${Number(latestPt.score).toFixed(2)}) — ${escapeHtml(latestPt.summary || "steady open tape")}.`;
-                }
             }
 
             const contracts = (snap && Array.isArray(snap.contracts)) ? snap.contracts : [];
@@ -2451,8 +1960,6 @@ def build_index_page(out_dir: Path, watchlist: list):
                 liqEl.innerHTML = "<p style='padding:12px;'>No contract data available for liquidity map.</p>";
                 Plotly.purge(ivEl);
                 ivEl.innerHTML = "<p style='padding:12px;'>No reliable IV data available for smile chart.</p>";
-                if (capLiq) capLiq.innerHTML = "<strong>Liquidity Map Story:</strong> No contracts available.";
-                if (capIv) capIv.innerHTML = "<strong>Volatility Smile Story:</strong> No IV points available.";
                 return;
             }
 
@@ -2472,51 +1979,25 @@ def build_index_page(out_dir: Path, watchlist: list):
                         opacity: 0.72,
                         line: { width: 1, color: "white" }
                     },
-                    text: sub.map(c => `${optType} $${fmtNum(c.strike)} (${c.exp}, ${c.dte}d)<br>Vol: ${Number(c.vol || 0).toLocaleString()} | OI: ${Number(c.oi || 0).toLocaleString()}<br>Open-Market Avg Spread: ${fmtNum(c.avgSpread, true)} | Last: $${fmtNum(c.last)}`),
+                    text: sub.map(c => `${optType} $${fmtNum(c.strike)} (${c.exp}, ${c.dte}d)<br>Vol: ${Number(c.vol || 0).toLocaleString()} | OI: ${Number(c.oi || 0).toLocaleString()}<br>Avg Spread: ${fmtNum(c.avgSpread, true)} | Last: $${fmtNum(c.last)}`),
                     hovertemplate: "%{text}<extra></extra>"
                 };
             });
 
-            const topVolContract = [...cleanLiqContracts].sort((a, b) => Number(b.vol || 0) - Number(a.vol || 0))[0];
-            const tightestSpreadContract = [...cleanLiqContracts].filter(c => Number(c.vol || 0) >= 10).sort((a, b) => Number(a.avgSpread) - Number(b.avgSpread))[0];
-            const liqAnnotations = [];
-            if (topVolContract) {
-                liqAnnotations.push({
-                    x: Number(topVolContract.vol || 0),
-                    y: Number(topVolContract.avgSpread),
-                    text: `Peak Vol: ${topVolContract.type} $${fmtNum(topVolContract.strike)} (${Number(topVolContract.vol || 0).toLocaleString()})`,
-                    showarrow: true, arrowhead: 2, ax: -20, ay: -28,
-                    bgcolor: "rgba(255,255,255,0.9)", bordercolor: "#2563eb", borderwidth: 1,
-                    font: { size: 11, color: "#1e293b" }
-                });
-            }
-
             Plotly.newPlot(liqEl, liqTraces, {
                 template: "plotly_white",
                 height: 420,
-                title: { text: `${ticker} Liquidity Map (${sessionTag} · Volume vs. Open Avg Spread %, Bubble = OI)`, font: { size: 15 } },
-                xaxis: { title: "Contract Volume" },
-                yaxis: { title: "Open-Market Avg Spread %" },
+                title: { text: `${ticker} Liquidity Map (Volume vs Avg Spread %, Clean Two-Sided Quotes)`, font: { size: 15 } },
+                xaxis: { title: "Volume" },
+                yaxis: { title: "Avg Spread %" },
                 legend: { title: { text: "Option Type" } },
-                annotations: liqAnnotations,
                 margin: { l: 60, r: 30, t: 55, b: 50 }
             }, { responsive: true });
-
-            if (capLiq) {
-                const peakStr = topVolContract
-                    ? `Highest volume sits in <strong>${escapeHtml(topVolContract.type)} $${fmtNum(topVolContract.strike)}</strong> (${Number(topVolContract.vol || 0).toLocaleString()} vol, ${fmtNum(topVolContract.avgSpread, true)} open avg spread).`
-                    : "No active volume leaders in clean quotes.";
-                const tightStr = tightestSpreadContract
-                    ? ` Tightest active spread (vol &ge; 10) is <strong>${escapeHtml(tightestSpreadContract.type)} $${fmtNum(tightestSpreadContract.strike)}</strong> at <strong>${fmtNum(tightestSpreadContract.avgSpread, true)}</strong>.`
-                    : "";
-                capLiq.innerHTML = `<strong>Liquidity Map Story (${escapeHtml(sessionTag)}):</strong> ${peakStr}${tightStr}`;
-            }
 
             const validIv = contracts.filter(c => !c.noBid && !c.arb && c.iv !== null && c.iv !== undefined && Number(c.iv) > 1 && Number(c.iv) < 400);
             if (validIv.length === 0) {
                 Plotly.purge(ivEl);
                 ivEl.innerHTML = "<p style='padding:12px;'>No reliable IV data available for smile chart.</p>";
-                if (capIv) capIv.innerHTML = "<strong>Volatility Smile Story:</strong> No reliable IV points available.";
                 return;
             }
 
@@ -2542,63 +2023,14 @@ def build_index_page(out_dir: Path, watchlist: list):
                 });
             });
 
-            const spotNum = (snap && snap.spot) ? Number(snap.spot) : null;
-            const ivShapes = [];
-            if (spotNum && Number.isFinite(spotNum) && spotNum > 0) {
-                ivShapes.push({
-                    type: "line", x0: spotNum, x1: spotNum, y0: 0, y1: 1, yref: "paper",
-                    line: { color: "#475569", width: 1.5, dash: "dot" }
-                });
-            }
-
             Plotly.newPlot(ivEl, ivTraces, {
                 template: "plotly_white",
                 height: 420,
-                title: { text: `${ticker} Implied Volatility Smile (${sessionTag} · Dotted Line = Spot)`, font: { size: 15 } },
-                xaxis: { title: "Strike Price ($)" },
+                title: { text: `${ticker} Implied Volatility Smile by Expiration`, font: { size: 15 } },
+                xaxis: { title: "Strike Price" },
                 yaxis: { title: "Implied Volatility", tickformat: ".1%" },
-                shapes: ivShapes,
                 margin: { l: 65, r: 30, t: 55, b: 50 }
             }, { responsive: true });
-
-            if (capIv) {
-                const ins = (snap && snap.insights) ? snap.insights : {};
-                const skewPct = (ins.skew_diff_pct !== null && ins.skew_diff_pct !== undefined) ? Number(ins.skew_diff_pct) : null;
-                const slopePct = (ins.iv_slope_pct !== null && ins.iv_slope_pct !== undefined) ? Number(ins.iv_slope_pct) : null;
-                const skewDesc = skewPct === null
-                    ? "Put/Call IV skew is balanced or unmeasured"
-                    : (skewPct >= 2 ? `Downside put skew is elevated (Put IV > Call IV by +${skewPct.toFixed(1)}%)`
-                        : (skewPct <= -2 ? `Upside call skew leads (Call IV > Put IV by +${Math.abs(skewPct).toFixed(1)}%)`
-                            : `Put/Call IV skew is nearly flat (${skewPct >= 0 ? "+" : ""}${skewPct.toFixed(1)}%)`));
-                const slopeDesc = slopePct === null
-                    ? ""
-                    : (slopePct >= 8 ? ` with an inverted/front-loaded term curve (${slopePct >= 0 ? "+" : ""}${slopePct.toFixed(1)}%).`
-                        : (slopePct <= -8 ? ` with a normal contango term curve (${slopePct.toFixed(1)}%).`
-                            : ` with a flat term slope (${slopePct >= 0 ? "+" : ""}${slopePct.toFixed(1)}%).`));
-                const spotDesc = spotNum ? ` Spot reference is <strong>$${spotNum.toFixed(2)}</strong>.` : "";
-                capIv.innerHTML = `<strong>Volatility Smile Story (${escapeHtml(sessionTag)}):</strong> ${skewDesc}${slopeDesc}${spotDesc}`;
-            }
-        }
-
-        function updateSessionBadge(snap, tel, openHistory) {
-            const badge = document.getElementById("session-badge");
-            if (!badge) return;
-            const sInfo = (snap && snap.session_info) ? snap.session_info : {};
-            const isCurrent = Boolean(sInfo.is_current_session);
-            const label = sInfo.session_label || (isCurrent ? "Current Session" : "Previous Session");
-            const sDate = sInfo.session_date || (tel && tel.session_date) || "";
-            const pTag = sInfo.print_tag || (tel && tel.last_pull && tel.last_pull.print_tag) || "";
-            const isOpen = (sInfo.market_is_open !== undefined) ? Boolean(sInfo.market_is_open) : isCurrent;
-            const cachedN = Array.isArray(openHistory) ? openHistory.length : 0;
-
-            badge.className = "session-badge " + (isCurrent ? "current-session" : "previous-session");
-            const extraParts = [
-                sDate,
-                isOpen ? "Market Open" : "Market Closed",
-                cachedN ? `${cachedN}/80 Open Snapshots` : null,
-                pTag && pTag !== "INTRADAY" ? pTag : null
-            ].filter(Boolean);
-            badge.textContent = `Data Shown: ${label}` + (extraParts.length ? ` (${extraParts.join(" · ")})` : "");
         }
 
         function renderTickerView(ticker) {
@@ -2606,18 +2038,15 @@ def build_index_page(out_dir: Path, watchlist: list):
             populateWatchlistControls(ticker);
 
             const snap = (SNAPSHOT_PAYLOAD.tickers || {})[ticker];
-            const rawHistory = (STATE_PAYLOAD.market_history || {})[ticker] || [];
-            const openHistory = getOpenMarketHistory(rawHistory);
-            const tel = (STATE_PAYLOAD.session_telemetry || {})[ticker] || {};
+            const history = getMarketOpenHistory(ticker);
+            const cap = Number(snap?.max_market_snapshots || SNAPSHOT_PAYLOAD.max_market_snapshots || MAX_MARKET_SNAPSHOTS);
             const noticeEl = document.getElementById("ticker-notice");
             const warnBanner = document.getElementById("warning-banner");
             const warnList = document.getElementById("warning-list");
 
-            updateSessionBadge(snap, tel, openHistory);
-
             if (!snap) {
                 if (noticeEl) {
-                    noticeEl.textContent = `No snapshot found yet for ${ticker}. GitHub Actions scans M–F 08:15–15:30 CT every 15 minutes.`;
+                    noticeEl.textContent = `No snapshot found yet for ${ticker}. It may not be in the background watchlist or hasn't finished its first clean scan.`;
                     noticeEl.classList.add("visible");
                 }
                 document.getElementById("dashboard-title").textContent = `${ticker} Options Scanner Dashboard`;
@@ -2625,7 +2054,8 @@ def build_index_page(out_dir: Path, watchlist: list):
                 document.getElementById("contracts-tbody").innerHTML = "";
                 document.getElementById("filter-count").textContent = "0 matching contracts";
                 document.getElementById("stat-matching-count").textContent = "0";
-                renderTickerCharts(ticker, null, []);
+                renderSessionBreakdown(ticker, null, history);
+                renderTickerCharts(ticker, null, history);
                 return;
             }
 
@@ -2634,31 +2064,13 @@ def build_index_page(out_dir: Path, watchlist: list):
                 noticeEl.textContent = "";
             }
 
-            const sInfo = snap.session_info || {};
             const spotStr = (snap.spot !== null && snap.spot !== undefined) ? `$${Number(snap.spot).toFixed(2)}` : "N/A";
-            const refreshNum = Math.max(
-                Number(snap.refresh_count ?? snap.sample_rounds ?? 1),
-                openHistory.length || 1
-            );
+            const availCount = history.length;
             const intervalMin = snap.refresh_interval_minutes ?? SNAPSHOT_PAYLOAD.refresh_interval_minutes ?? 15;
-            const maxCache = snap.max_cached_snapshots ?? SNAPSHOT_PAYLOAD.max_cached_snapshots ?? 80;
-            const sessionWin = (snap.spread_session && snap.spread_session.window_label)
-                ? snap.spread_session.window_label
-                : "08:15–15:30 CT";
-            const openPrintTime = (sInfo.open_print && sInfo.open_print.trade_time_ct) ? `${sInfo.open_print.trade_time_ct} CT` : "pending";
-            const closePrintTime = (sInfo.close_print && sInfo.close_print.trade_time_ct) ? `${sInfo.close_print.trade_time_ct} CT` : "pending";
-            const lagStr = (sInfo.api_lag_minutes !== undefined && sInfo.api_lag_minutes !== null) ? `~${Number(sInfo.api_lag_minutes).toFixed(0)}m lag` : "";
-            const sessBadgeText = sInfo.is_current_session ? "Current Session" : "Previous Session";
-
-            document.title = `${ticker} Options Scan Dashboard (${sessBadgeText})`;
+            document.title = `${ticker} Options Scan Dashboard`;
             document.getElementById("dashboard-title").textContent = `${ticker} Options Scanner Dashboard`;
             document.getElementById("dashboard-meta").innerHTML =
-                `Session: <strong>${escapeHtml(sessBadgeText)}</strong> (${escapeHtml(sInfo.session_date || "-")}) | ` +
-                `Underlying Price: <strong>${spotStr}</strong> | ` +
-                `Open/Close Prints: <strong>${escapeHtml(openPrintTime)} / ${escapeHtml(closePrintTime)}</strong>` +
-                (lagStr ? ` (<strong>${escapeHtml(lagStr)}</strong>)` : "") +
-                ` | Open Spread Window: <strong>${escapeHtml(sessionWin)}</strong> | ` +
-                `Snapshot Time: <strong>${escapeHtml(snap.fetched_at || "-")}</strong> | Snapshot #<strong>${refreshNum}</strong> (${openHistory.length}/${maxCache} cached · Every <strong>${intervalMin}m</strong> M–F 08:15–15:30 CT)`;
+                `Underlying Price: <strong>${spotStr}</strong> | Session: <strong>snapshot ${availCount}/${cap}</strong> | Background Interval: <strong>Every ${intervalMin} min (market-open)</strong> | Latest Snapshot: <strong>${escapeHtml(snap.fetched_at || "-")}</strong>`;
 
             const warnings = Array.isArray(snap.warnings) ? snap.warnings : [];
             if (warnings.length > 0 && warnBanner && warnList) {
@@ -2689,23 +2101,15 @@ def build_index_page(out_dir: Path, watchlist: list):
             document.getElementById("stat-calls").textContent = counts.calls ?? 0;
             document.getElementById("stat-puts").textContent = counts.puts ?? 0;
 
-            document.getElementById("story-banner").innerHTML = `<strong>Tale of the Tape:</strong> ${summarizeNarrative(openHistory, snap)}`;
+            renderSessionBreakdown(ticker, snap, history);
+            document.getElementById("story-banner").innerHTML = `<strong>Order Flow Story:</strong> ${summarizeNarrative(history, cap)}`;
 
             const contracts = Array.isArray(snap.contracts) ? snap.contracts : [];
             const tbody = document.getElementById("contracts-tbody");
             tbody.innerHTML = contracts.map(r => {
                 const isFlagged = Boolean(r.noBid || r.stale || r.arb);
                 const rowCls = isFlagged ? ' class="flagged-row"' : "";
-                const winTxt = r.sessionLabel || sessionWin;
-                const spreadTitle = `Averaged across ${r.samples || 0} open-market sample(s) in ${winTxt}`;
-                const calcCount = Math.max(0, Math.min(80, Number(r.greekCalcCount || 0)));
-                const calcRatio = calcCount / 80.0;
-                const greekAlpha = calcCount > 0 ? (0.08 + calcRatio * 0.42).toFixed(3) : "0";
-                const greekStyle = calcCount > 0
-                    ? ` style="background-color: rgba(251, 146, 60, ${greekAlpha}); color: #431407; font-weight: ${calcCount >= 40 ? "600" : "400"};"`
-                    : "";
-                const greekSrcLabel = r.greekComputed ? "Calculated fallback this run" : "From Yahoo Finance";
-                const greekTitle = `${greekSrcLabel} · Calculated count: ${calcCount}/80`;
+                const spreadTitle = `Averaged across ${r.samples || 0} clean sample(s)`;
                 return `<tr${rowCls}>
                     <td>${escapeHtml(r.type || "-")}</td>
                     <td>${escapeHtml(r.exp || "-")}</td>
@@ -2721,8 +2125,8 @@ def build_index_page(out_dir: Path, watchlist: list):
                     <td>${r.oi ?? 0}</td>
                     <td>${fmtNum(r.volOi)}</td>
                     <td>${fmtNum(r.iv, true)}</td>
-                    <td${greekStyle} title="${escapeHtml(greekTitle)}">${fmtNum(r.delta, false, 3)}</td>
-                    <td${greekStyle} title="${escapeHtml(greekTitle)}">${fmtNum(r.theta, false, 3)}</td>
+                    <td>${fmtNum(r.delta, false, 3)}</td>
+                    <td>${fmtNum(r.theta, false, 3)}</td>
                     <td>${r.noBid ? "YES" : "No"}</td>
                     <td>${r.stale ? "YES" : "No"}</td>
                 </tr>`;
@@ -2730,7 +2134,7 @@ def build_index_page(out_dir: Path, watchlist: list):
 
             loadFilterState();
             filterTable();
-            renderTickerCharts(ticker, snap, openHistory);
+            renderTickerCharts(ticker, snap, history);
         }
 
         function sortTable(tableId, colIdx) {
@@ -2920,8 +2324,8 @@ def build_index_page(out_dir: Path, watchlist: list):
                     const intervalMin = nextSnap.refresh_interval_minutes ?? 15;
                     const checkedSuffix = !isInitial ? " (auto-checked)" : "";
                     statusEl.textContent = nextUpdatedAt
-                        ? `Every ${intervalMin}m M–F 08:15–15:30 CT · Last batch: ${nextUpdatedAt}${checkedSuffix}`
-                        : `Every ${intervalMin}m M–F 08:15–15:30 CT · ${wl.length} tickers configured`;
+                        ? `Every ${intervalMin} min · Last batch: ${nextUpdatedAt}${checkedSuffix}`
+                        : `Every ${intervalMin} min · ${wl.length} tickers configured`;
                 }
 
                 if (isInitial) {
@@ -2974,15 +2378,6 @@ def build_index_page(out_dir: Path, watchlist: list):
 
 
 def main():
-    now_ct = datetime.now(CENTRAL_TZ)
-    allow_pre_open_bootstrap = os.getenv("ALLOW_PRE_OPEN_BOOTSTRAP", "").strip().lower() in ("1", "true", "yes")
-    if (not is_within_session_window(now_ct)) and not allow_pre_open_bootstrap:
-        print(
-            f"[Schedule] Current time is {now_ct.strftime('%Y-%m-%d %H:%M:%S %Z')} "
-            f"(outside M-F 08:15–15:30 CT window). Preserving existing snapshots & history."
-        )
-        return
-
     config = get_scan_config()
     global GLOBAL_STATE
     GLOBAL_STATE = DashboardState(config)
@@ -2993,7 +2388,7 @@ def main():
 
     GLOBAL_STATE.save()
     build_index_page(Path(config.out_dir), config.tickers)
-    print("\nWatchlist snapshot & index generation complete.")
+    print("\n50-ticker background snapshot & index generation complete.")
 
 
 if __name__ == "__main__":
