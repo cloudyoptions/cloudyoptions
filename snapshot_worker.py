@@ -48,7 +48,7 @@ def get_scan_config():
     """Reads up to 50 watchlist tickers and optional MAX_PREMIUM from environment variables."""
     raw_tickers = os.getenv(
         "TICKERS",
-        "AAL, AAPL, AMZN, AVGO, BAC, CLF, CLSK, COIN, CSCO, F, GOOGL, IBIT, JD, KO, MARA, NVDA, ONDS, OSCR, PEP, PFE, PG, PLTR, QQQ, RIOT, RIVN, RKLB, S, SBUX, SLV, SOFI, SPCX, SPY, SQQQ, T, TSLA, UBER, WMT, WULF, XLE, XLF, XLU, XLP, HOOD, TLT, DIS, PEP, FCX, NKE, MCD"
+        "AAL, AAPL, AMZN, AVGO, BAC, CLF, CLSK, COIN, CSCO, F, GOOGL, IBIT, JD, KO, MARA, NVDA, ONDS, OSCR, PEP, PFE, PG, PLTR, QQQ, RIOT, RIVN, RKLB, S, SBUX, SLV, SOFI, SPCX, SPY, SQQQ, T, TSLA, UBER, WMT, WULF, XLE, XLF, XLU, XLP, FCX, NKE, MCD, DIS, TLT"
     ).strip()
     if not raw_tickers:
         sys.exit("No ticker(s) entered in TICKERS.")
