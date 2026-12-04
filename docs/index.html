@@ -724,6 +724,7 @@
                 const biases = history.map(h => h.bias);
                 const summaries = history.map(h => h.summary || "");
                 const printTags = history.map(h => h.print_tag || "INTRADAY");
+                const movedCounts = history.map(h => Number(h.moved_contracts || 0));
                 const spots = history.map(h => h.spot);
                 const callVols = history.map(h => h.call_vol_share);
                 const callOis = history.map(h => h.call_oi_share);
@@ -735,10 +736,9 @@
 
                 const markerColors = biases.map(b => b === "Bullish" ? "#16a34a" : (b === "Bearish" ? "#dc2626" : "#ca8a04"));
                 const hoverStory = rounds.map((r, i) =>
-                    `<b>Snapshot #${r} (${escapeHtml(xLabels[i])} CT · ${escapeHtml(printTags[i])})</b><br>Regime: <b>${biases[i]}</b> (Score: ${scores[i] >= 0 ? "+" : ""}${Number(scores[i]).toFixed(2)})<br>Drivers: ${escapeHtml(summaries[i])}`
+                    `<b>Snapshot #${r} (${escapeHtml(xLabels[i])} CT · ${escapeHtml(printTags[i])}, ${movedCounts[i]}c moved)</b><br>Regime: <b>${biases[i]}</b> (Score: ${scores[i] >= 0 ? "+" : ""}${Number(scores[i]).toFixed(2)})<br>Drivers: ${escapeHtml(summaries[i])}`
                 );
 
-                // Vertical day-boundary markers across the multi-day 80-snapshot cache
                 const dayShapes = [];
                 const dayAnnotations = [];
                 let prevSessionDate = null;
@@ -867,7 +867,6 @@
                 c => !c.noBid && !c.arb && c.avgSpread !== null && c.avgSpread !== undefined && Number.isFinite(Number(c.avgSpread))
             );
 
-            // Build Liquidity Map narrative readout & focal point annotation
             const liquidSweetSpot = cleanLiqContracts
                 .filter(c => Number(c.vol || 0) > 0 && Number(c.avgSpread) <= 15.0)
                 .sort((a, b) => (Number(b.vol || 0) / (1 + Number(b.avgSpread))) - (Number(a.vol || 0) / (1 + Number(a.avgSpread))));
@@ -1080,13 +1079,16 @@
 
             const sInfo = snap.session_info || {};
             const spotStr = (snap.spot !== null && snap.spot !== undefined) ? `$${Number(snap.spot).toFixed(2)}` : "N/A";
-            const refreshNum = snap.refresh_count ?? snap.sample_rounds ?? (history.length || 1);
             const intervalMin = snap.refresh_interval_minutes ?? SNAPSHOT_PAYLOAD.refresh_interval_minutes ?? 15;
             const sessionWin = (snap.spread_session && snap.spread_session.window_label)
                 ? snap.spread_session.window_label
                 : "08:15–15:15 CT";
-            const openPrintTime = (sInfo.open_print && sInfo.open_print.trade_time_ct) ? `${sInfo.open_print.trade_time_ct} CT` : "pending";
-            const closePrintTime = (sInfo.close_print && sInfo.close_print.trade_time_ct) ? `${sInfo.close_print.trade_time_ct} CT` : "pending";
+            const openPrintTime = (sInfo.open_print && sInfo.open_print.trade_time_ct)
+                ? `${sInfo.open_print.trade_time_ct} CT (${sInfo.open_print.moved_contracts || 0}c)`
+                : "pending";
+            const closePrintTime = (sInfo.close_print && sInfo.close_print.trade_time_ct)
+                ? `${sInfo.close_print.trade_time_ct} CT (${sInfo.close_print.moved_contracts || 0}c)`
+                : "pending";
             const lagStr = (sInfo.api_lag_minutes !== undefined && sInfo.api_lag_minutes !== null) ? `~${Number(sInfo.api_lag_minutes).toFixed(0)}m lag` : "";
             const shownDate = sInfo.active_session_date || sInfo.session_date || "-";
 
