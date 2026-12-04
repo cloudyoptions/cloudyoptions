@@ -196,69 +196,35 @@ def get_scan_config():
     )
 
 
-def _extract_scalar_float(val, positive_only=False):
-    """Safely unwraps non-dict scalars/1D values into a finite Python float or None."""
-    if val is None or isinstance(val, dict):
-        return None
-    if isinstance(val, (pd.Series, pd.Index, list, tuple, np.ndarray)):
-        arr = np.asarray(val).ravel()
-        if arr.size == 0:
-            return None
-        val = arr[-1]
-    if isinstance(val, dict) or val is None:
+def get_current_price(tk):
+    try:
+        fast = tk.fast_info
+        price = fast.get("lastPrice") or fast.get("last_price")
+        if price is not None and math.isfinite(float(price)) and float(price) > 0:
+            return float(price)
+    except Exception:
+        pass
+    try:
+        hist = tk.history(period="5d")
+        if hist is not None and not hist.empty and "Close" in hist.columns:
+            close_series = hist["Close"].dropna()
+            if not close_series.empty:
+                val = float(close_series.iloc[-1])
+                if math.isfinite(val) and val > 0:
+                    return val
+    except Exception:
+        pass
+    return math.nan
+
+
+def _clean_num(val, decimals=2):
+    if val is None or (isinstance(val, float) and (math.isnan(val) or not math.isfinite(val))):
         return None
     try:
         f = float(val)
     except (TypeError, ValueError):
         return None
     if not math.isfinite(f):
-        return None
-    if positive_only and f <= 0:
-        return None
-    return f
-
-
-def _extract_1d_close_series(hist):
-    """Extracts a clean 1D numeric Close Series from a yfinance history DataFrame."""
-    if hist is None or hist.empty or "Close" not in hist.columns:
-        return pd.Series(dtype="float64")
-    close_col = hist["Close"]
-    if isinstance(close_col, pd.DataFrame):
-        if close_col.shape[1] == 0:
-            return pd.Series(dtype="float64")
-        close_col = close_col.iloc[:, 0]
-    series = pd.to_numeric(close_col, errors="coerce").dropna()
-    return series
-
-
-def get_current_price(tk):
-    try:
-        fast = tk.fast_info
-        for key in ("lastPrice", "last_price", "regularMarketPrice", "previousClose", "previous_close"):
-            raw = fast.get(key) if isinstance(fast, dict) else getattr(fast, key, None)
-            px = _extract_scalar_float(raw, positive_only=True)
-            if px is not None:
-                return px
-    except Exception:
-        pass
-
-    try:
-        hist = tk.history(period="5d", auto_adjust=True)
-        close_series = _extract_1d_close_series(hist)
-        close_series = close_series[close_series > 0]
-        if not close_series.empty:
-            px = _extract_scalar_float(close_series.iloc[-1], positive_only=True)
-            if px is not None:
-                return px
-    except Exception:
-        pass
-
-    return math.nan
-
-
-def _clean_num(val, decimals=2):
-    f = _extract_scalar_float(val, positive_only=False)
-    if f is None:
         return None
     return round(f, decimals)
 
@@ -398,7 +364,6 @@ def compute_map_bias_flag(df):
 
 
 def get_volatility_insights(tk, full_df, underlying_price):
-    spot = _extract_scalar_float(underlying_price, positive_only=True)
     map_bias = compute_map_bias_flag(full_df)
     insights = {
         "current_30d_hv": None,
@@ -421,21 +386,21 @@ def get_volatility_insights(tk, full_df, underlying_price):
     }
 
     try:
-        hist = tk.history(period="1y", auto_adjust=True)
-        close_vals = _extract_1d_close_series(hist)
-        close_vals = close_vals[close_vals > 0]
-        if len(close_vals) >= 30:
-            log_returns = np.log(close_vals / close_vals.shift(1))
-            rolling_30d_hv = log_returns.rolling(window=30).std() * np.sqrt(252) * 100.0
-            hv_series = rolling_30d_hv.dropna()
-            hv_series = hv_series[np.isfinite(hv_series) & (hv_series > 0) & (hv_series < 300)]
+        hist = tk.history(period="1y")
+        if hist is not None and not hist.empty and len(hist) >= 30 and "Close" in hist.columns:
+            close_vals = pd.to_numeric(hist["Close"], errors="coerce").dropna()
+            close_vals = close_vals[close_vals > 0]
+            if len(close_vals) >= 30:
+                log_returns = np.log(close_vals / close_vals.shift(1))
+                rolling_30d_hv = log_returns.rolling(window=30).std() * np.sqrt(252) * 100.0
+                hv_series = rolling_30d_hv.dropna()
+                hv_series = hv_series[np.isfinite(hv_series) & (hv_series > 0) & (hv_series < 300)]
 
-            if not hv_series.empty:
-                current_hv = _extract_scalar_float(hv_series.iloc[-1], positive_only=True)
-                hv_high = _extract_scalar_float(hv_series.max(), positive_only=True)
-                hv_low = _extract_scalar_float(hv_series.min(), positive_only=True)
+                if not hv_series.empty:
+                    current_hv = float(hv_series.iloc[-1])
+                    hv_high = float(hv_series.max())
+                    hv_low = float(hv_series.min())
 
-                if current_hv is not None and hv_high is not None and hv_low is not None:
                     hv_rank = 0.0
                     if hv_high > hv_low:
                         hv_rank = ((current_hv - hv_low) / (hv_high - hv_low)) * 100.0
@@ -449,7 +414,7 @@ def get_volatility_insights(tk, full_df, underlying_price):
         pass
 
     try:
-        if full_df is not None and not full_df.empty and spot is not None:
+        if full_df is not None and not full_df.empty and underlying_price and math.isfinite(underlying_price) and underlying_price > 0:
             iv_series = pd.to_numeric(full_df.get("impliedVolatility"), errors="coerce")
             strike_series = pd.to_numeric(full_df.get("strike"), errors="coerce")
             reliable_mask = full_df["ivReliable"] if "ivReliable" in full_df.columns else pd.Series(True, index=full_df.index)
@@ -467,23 +432,20 @@ def get_volatility_insights(tk, full_df, underlying_price):
             if not valid_ivs.empty:
                 valid_ivs["impliedVolatility"] = iv_series.loc[valid_ivs.index]
                 valid_ivs["strike"] = strike_series.loc[valid_ivs.index]
-                valid_ivs["strike_diff"] = (valid_ivs["strike"] - spot).abs()
+                valid_ivs["strike_diff"] = (valid_ivs["strike"] - underlying_price).abs()
                 atm_contracts = valid_ivs.nsmallest(6, "strike_diff")
-                mean_atm_iv = _extract_scalar_float(atm_contracts["impliedVolatility"].mean(), positive_only=True)
-                if mean_atm_iv is not None:
-                    mean_atm_iv_pct = mean_atm_iv * 100.0
-                    insights["atm_iv"] = round(mean_atm_iv_pct, 2)
+                mean_atm_iv = float(atm_contracts["impliedVolatility"].mean()) * 100.0
+                insights["atm_iv"] = round(mean_atm_iv, 2)
 
-                    cur_hv = insights["current_30d_hv"]
-                    if cur_hv is not None and cur_hv > 0:
-                        ratio = mean_atm_iv_pct / cur_hv
-                        insights["iv_hv_ratio"] = round(ratio, 2)
-                        if ratio > 1.10:
-                            insights["pricing_bias"] = "Overpriced (Sell Bias)"
-                        elif ratio < 0.90:
-                            insights["pricing_bias"] = "Underpriced (Buy Bias)"
-                        else:
-                            insights["pricing_bias"] = "Fairly Valued"
+                if insights["current_30d_hv"] and insights["current_30d_hv"] > 0:
+                    ratio = mean_atm_iv / insights["current_30d_hv"]
+                    insights["iv_hv_ratio"] = round(ratio, 2)
+                    if ratio > 1.10:
+                        insights["pricing_bias"] = "Overpriced (Sell Bias)"
+                    elif ratio < 0.90:
+                        insights["pricing_bias"] = "Underpriced (Buy Bias)"
+                    else:
+                        insights["pricing_bias"] = "Fairly Valued"
     except Exception:
         pass
 
@@ -518,29 +480,27 @@ def _norm_pdf(x):
 
 def black_scholes_greeks(option_type, S, K, T_years, sigma, r=RISK_FREE_RATE):
     nan_result = {"delta": math.nan, "gamma": math.nan, "theta": math.nan, "vega": math.nan}
-    s_val = _extract_scalar_float(S, positive_only=True)
-    k_val = _extract_scalar_float(K, positive_only=True)
-    t_val = _extract_scalar_float(T_years, positive_only=True)
-    sig_val = _extract_scalar_float(sigma, positive_only=True)
-    if s_val is None or k_val is None or t_val is None or sig_val is None:
+    if any(v is None or (isinstance(v, float) and math.isnan(v)) for v in (S, K, T_years, sigma)):
+        return nan_result
+    if S <= 0 or K <= 0 or T_years <= 0 or sigma <= 0:
         return nan_result
     try:
-        sqrt_T = math.sqrt(t_val)
-        d1 = (math.log(s_val / k_val) + (r + 0.5 * sig_val ** 2) * t_val) / (sig_val * sqrt_T)
-        d2 = d1 - sig_val * sqrt_T
-        gamma = _norm_pdf(d1) / (s_val * sig_val * sqrt_T)
-        vega = s_val * _norm_pdf(d1) * sqrt_T / 100.0
+        sqrt_T = math.sqrt(T_years)
+        d1 = (math.log(S / K) + (r + 0.5 * sigma ** 2) * T_years) / (sigma * sqrt_T)
+        d2 = d1 - sigma * sqrt_T
+        gamma = _norm_pdf(d1) / (S * sigma * sqrt_T)
+        vega = S * _norm_pdf(d1) * sqrt_T / 100.0
         if option_type == "Call":
             delta = _norm_cdf(d1)
             theta_annual = (
-                -(s_val * _norm_pdf(d1) * sig_val) / (2 * sqrt_T)
-                - r * k_val * math.exp(-r * t_val) * _norm_cdf(d2)
+                -(S * _norm_pdf(d1) * sigma) / (2 * sqrt_T)
+                - r * K * math.exp(-r * T_years) * _norm_cdf(d2)
             )
         else:
             delta = _norm_cdf(d1) - 1.0
             theta_annual = (
-                -(s_val * _norm_pdf(d1) * sig_val) / (2 * sqrt_T)
-                + r * k_val * math.exp(-r * t_val) * _norm_cdf(-d2)
+                -(S * _norm_pdf(d1) * sigma) / (2 * sqrt_T)
+                + r * K * math.exp(-r * T_years) * _norm_cdf(-d2)
             )
         return {"delta": delta, "gamma": gamma, "theta": theta_annual / 365.0, "vega": vega}
     except (ValueError, ZeroDivisionError):
@@ -559,7 +519,6 @@ def add_computed_metrics(df, option_type, expiration, underlying_price, fetch_ti
     df["type"] = option_type
     df["expiration"] = expiration
 
-    spot = _extract_scalar_float(underlying_price, positive_only=True)
     exp_date = datetime.strptime(expiration, "%Y-%m-%d").date()
     days_to_expiration = (exp_date - date.today()).days
     df["daysToExpiration"] = days_to_expiration
@@ -584,11 +543,11 @@ def add_computed_metrics(df, option_type, expiration, underlying_price, fetch_ti
     crossed_market = (bid > 0) & (ask > 0) & (ask < bid)
     valid_spread = has_two_sided_market & ~crossed_market & (mid > 0)
 
-    if spot is not None:
+    if underlying_price and not math.isnan(underlying_price) and underlying_price > 0:
         if option_type == "Call":
-            intrinsic = (spot - df["strike"]).clip(lower=0)
+            intrinsic = (underlying_price - df["strike"]).clip(lower=0)
         else:
-            intrinsic = (df["strike"] - spot).clip(lower=0)
+            intrinsic = (df["strike"] - underlying_price).clip(lower=0)
         df["arbitrageViolation"] = (bid > 0) & (bid < intrinsic - ARBITRAGE_TOLERANCE)
     else:
         df["arbitrageViolation"] = False
@@ -602,9 +561,9 @@ def add_computed_metrics(df, option_type, expiration, underlying_price, fetch_ti
     reliable_oi = open_interest >= MIN_OI_FOR_RATIO
     df["volumeOiRatio"] = volume.where(reliable_oi) / open_interest.where(reliable_oi)
 
-    if spot is not None:
-        df["moneynessPct"] = (df["strike"] - spot) / spot * 100.0
-        df["inTheMoney"] = (df["strike"] < spot) if option_type == "Call" else (df["strike"] > spot)
+    if underlying_price and not math.isnan(underlying_price) and underlying_price > 0:
+        df["moneynessPct"] = (df["strike"] - underlying_price) / underlying_price * 100.0
+        df["inTheMoney"] = (df["strike"] < underlying_price) if option_type == "Call" else (df["strike"] > underlying_price)
     else:
         df["moneynessPct"] = math.nan
         df["inTheMoney"] = None
@@ -629,14 +588,13 @@ def add_computed_metrics(df, option_type, expiration, underlying_price, fetch_ti
     T_years = days_to_expiration / 365.0
     deltas, gammas, thetas, vegas = [], [], [], []
     for strike, sigma, is_rel in zip(df["strike"], df["impliedVolatility"], df["ivReliable"]):
-        sig_val = _extract_scalar_float(sigma, positive_only=False)
-        if not is_rel or sig_val is None or not (0.01 < sig_val < 4.0):
+        if not is_rel or sigma is None or pd.isna(sigma) or not (0.01 < float(sigma) < 4.0):
             deltas.append(math.nan)
             gammas.append(math.nan)
             thetas.append(math.nan)
             vegas.append(math.nan)
             continue
-        g = black_scholes_greeks(option_type, spot, strike, T_years, sig_val)
+        g = black_scholes_greeks(option_type, underlying_price, strike, T_years, float(sigma))
         deltas.append(g["delta"])
         gammas.append(g["gamma"])
         thetas.append(g["theta"])
@@ -729,27 +687,21 @@ def assess_snapshot_quality(full_df):
     return warnings
 
 
-def _safe_int(val, default=0):
-    f = _extract_scalar_float(val, positive_only=False)
-    if f is None:
-        return default
-    return int(round(f))
-
-
 def serialize_ticker_snapshot(ticker, underlying_price, full_df, filtered_df, warnings, vol_insights, sample_round, fetched_at, market_open=True):
     contracts = []
     for _, row in filtered_df.iterrows():
         iv_raw = row.get("impliedVolatility")
         iv_reliable = bool(row.get("ivReliable", False))
         iv_clean = None
-        iv_val = _extract_scalar_float(iv_raw, positive_only=False)
-        if iv_reliable and iv_val is not None and 0.01 < iv_val < 4.0:
-            iv_clean = _clean_num(iv_val * 100.0, 2)
+        if iv_reliable and iv_raw is not None and not pd.isna(iv_raw) and math.isfinite(float(iv_raw)):
+            iv_val = float(iv_raw)
+            if 0.01 < iv_val < 4.0:
+                iv_clean = _clean_num(iv_val * 100.0, 2)
 
         contracts.append({
             "type": str(row.get("type", "-")),
             "exp": str(row.get("expiration", "-")),
-            "dte": _safe_int(row.get("daysToExpiration", 0), 0),
+            "dte": int(pd.to_numeric(row.get("daysToExpiration", 0), errors="coerce") or 0),
             "strike": _clean_num(row.get("strike"), 2),
             "moneyness": _clean_num(row.get("moneynessPct"), 2),
             "last": _clean_num(row.get("lastPrice"), 2),
@@ -757,9 +709,9 @@ def serialize_ticker_snapshot(ticker, underlying_price, full_df, filtered_df, wa
             "ask": _clean_num(row.get("ask"), 2),
             "mid": _clean_num(row.get("midPrice"), 2),
             "avgSpread": _clean_num(row.get("avgSpreadPct", row.get("spreadPct")), 2),
-            "samples": _safe_int(row.get("spreadSampleCount", 0), 0),
-            "vol": _safe_int(row.get("volume", 0), 0),
-            "oi": _safe_int(row.get("openInterest", 0), 0),
+            "samples": int(pd.to_numeric(row.get("spreadSampleCount", 0), errors="coerce") or 0),
+            "vol": int(pd.to_numeric(row.get("volume", 0), errors="coerce") or 0),
+            "oi": int(pd.to_numeric(row.get("openInterest", 0), errors="coerce") or 0),
             "volOi": _clean_num(row.get("volumeOiRatio"), 2),
             "iv": iv_clean,
             "delta": _clean_num(row.get("delta"), 3),
@@ -778,8 +730,8 @@ def serialize_ticker_snapshot(ticker, underlying_price, full_df, filtered_df, wa
         "fetched_at": fetched_at,
         "is_market_open": bool(market_open),
         "max_market_snapshots": MAX_MARKET_HISTORY_SAMPLES,
-        "sample_rounds": _safe_int(sample_round, 0),
-        "refresh_count": _safe_int(sample_round, 0),
+        "sample_rounds": sample_round,
+        "refresh_count": sample_round,
         "refresh_interval_minutes": BACKGROUND_REFRESH_INTERVAL_MINUTES,
         "warnings": warnings,
         "insights": vol_insights,
@@ -883,11 +835,12 @@ class DashboardState:
     def _append_spread_sample(self, ticker, contract_key, spread_pct):
         ticker_hist = self.spread_history.setdefault(ticker, {})
         samples = ticker_hist.setdefault(contract_key, [])
-        fval = _extract_scalar_float(spread_pct, positive_only=False)
-        if fval is not None and 0.0 <= fval <= 250.0:
-            samples.append(round(fval, 4))
-            if len(samples) > MAX_SPREAD_SAMPLES_PER_CONTRACT:
-                del samples[:-MAX_SPREAD_SAMPLES_PER_CONTRACT]
+        if spread_pct is not None and not pd.isna(spread_pct):
+            fval = float(spread_pct)
+            if math.isfinite(fval) and 0.0 <= fval <= 250.0:
+                samples.append(round(fval, 4))
+                if len(samples) > MAX_SPREAD_SAMPLES_PER_CONTRACT:
+                    del samples[:-MAX_SPREAD_SAMPLES_PER_CONTRACT]
         return list(samples)
 
     def get_spread_samples(self, ticker, contract_key, spread_pct):
@@ -905,10 +858,11 @@ class DashboardState:
 
         ts = timestamp_str or datetime.now(ET_ZONE).strftime("%H:%M:%S")
         rec_iso = recorded_at_iso or datetime.now(ET_ZONE).isoformat()
-        spot_clean = _extract_scalar_float(underlying_price, positive_only=True)
-        spot_val = round(spot_clean, 2) if spot_clean is not None else None
-        score_clean = _extract_scalar_float(vol_insights.get("map_bias_score", 0.0), positive_only=False) or 0.0
-
+        spot_val = (
+            round(float(underlying_price), 2)
+            if underlying_price is not None and math.isfinite(underlying_price) and underlying_price > 0
+            else None
+        )
         next_round = len(existing) + 1
         entry = {
             "round": next_round,
@@ -917,7 +871,7 @@ class DashboardState:
             "is_market_open": True,
             "spot": spot_val,
             "bias": vol_insights.get("map_bias", "Neutral"),
-            "score": float(score_clean),
+            "score": float(vol_insights.get("map_bias_score", 0.0) or 0.0),
             "summary": vol_insights.get("map_bias_summary", ""),
             "call_vol_share": vol_insights.get("call_vol_share"),
             "call_oi_share": vol_insights.get("call_oi_share"),
@@ -953,14 +907,13 @@ GLOBAL_STATE = None
 
 def print_minutely_data(ticker, underlying_price, full_df, filtered_df, vol_insights, sample_round, market_open):
     ts = datetime.now(ET_ZONE).strftime("%Y-%m-%d %H:%M:%S %Z")
-    spot_clean = _extract_scalar_float(underlying_price, positive_only=True)
-    px_str = f"${spot_clean:.2f}" if spot_clean is not None else "N/A"
-    hv = _extract_scalar_float(vol_insights.get("current_30d_hv"), positive_only=False)
-    iv = _extract_scalar_float(vol_insights.get("atm_iv"), positive_only=False)
-    ratio = _extract_scalar_float(vol_insights.get("iv_hv_ratio"), positive_only=False)
+    px_str = f"${underlying_price:.2f}" if underlying_price is not None and not math.isnan(underlying_price) else "N/A"
+    hv = vol_insights.get("current_30d_hv")
+    iv = vol_insights.get("atm_iv")
+    ratio = vol_insights.get("iv_hv_ratio")
     bias = vol_insights.get("map_bias", "Neutral")
-    score = _extract_scalar_float(vol_insights.get("map_bias_score", 0.0), positive_only=False) or 0.0
-    call_vol = _extract_scalar_float(vol_insights.get("call_vol_share"), positive_only=False)
+    score = vol_insights.get("map_bias_score", 0.0)
+    call_vol = vol_insights.get("call_vol_share")
 
     spread_col = "avgSpreadPct" if "avgSpreadPct" in full_df.columns else "spreadPct"
     valid_spreads = pd.to_numeric(full_df.get(spread_col), errors="coerce").dropna()
@@ -988,7 +941,6 @@ def scan_and_cache_ticker(ticker, config):
     underlying_price = get_current_price(tk)
     if underlying_price is None or not math.isfinite(underlying_price) or underlying_price <= 0:
         raise RuntimeError(f"Invalid or missing underlying price for {ticker}.")
-    underlying_price = float(underlying_price)
 
     expirations = tk.options
     if not expirations:
