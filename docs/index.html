@@ -66,6 +66,36 @@
             font-size: 0.82em;
             color: #475569;
         }
+        .header-row {
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 16px;
+            flex-wrap: wrap;
+        }
+        .session-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 7px 14px;
+            border-radius: 999px;
+            font-size: 0.84em;
+            font-weight: 700;
+            letter-spacing: 0.02em;
+            border: 1px solid #cbd5e1;
+            background: #f1f5f9;
+            color: #334155;
+        }
+        .session-badge.current-session {
+            background: #dcfce7;
+            border-color: #16a34a;
+            color: #166534;
+        }
+        .session-badge.previous-session {
+            background: #fef3c7;
+            border-color: #d97706;
+            color: #92400e;
+        }
         h1 {
             font-size: 1.6em;
             margin-bottom: 4px;
@@ -341,6 +371,7 @@
             <h1 id="dashboard-title">Options Scanner Dashboard</h1>
             <div class="meta" id="dashboard-meta">Loading latest background snapshot...</div>
         </div>
+        <div class="session-badge previous-session" id="session-badge">Session: Checking...</div>
     </div>
 
     <div id="ticker-notice" class="notice-bar"></div>
@@ -457,7 +488,7 @@
         <div class="filter-count" id="filter-count">0 matching contracts</div>
     </div>
 
-    <div class="note">Click any table header to sort. Avg Spread% averages clean spread% samples from the active 08:15–15:15 CT session (or the prior session ending 15:15 CT during 8–9 AM CT). Delta &amp; Theta show Yahoo Greeks when available or compute them when missing, shading mildly more orange on a 0&ndash;80 scale each time Greeks are calculated while keeping text legible. Red rows highlight no-bid, stale, or below-intrinsic quotes.</div>
+    <div class="note">Click any table header to sort. Avg Spread% averages clean spread% samples during active session windows (08:15–15:15 CT) and preserves prior session data during off-hours (15:00–08:30 CT). Delta &amp; Theta show Yahoo Greeks when available or compute them when missing, shading mildly more orange on a 0&ndash;80 scale each time Greeks are calculated while keeping text legible. Red rows highlight no-bid, stale, or below-intrinsic quotes.</div>
     <div class="table-wrap">
         <table class="data-table" id="scan-results-table" data-sort-col="" data-sort-dir="">
             <thead>
@@ -488,7 +519,7 @@
 
     <script>
         let SNAPSHOT_PAYLOAD = { updated_at: null, watchlist: [], tickers: {} };
-        let STATE_PAYLOAD = { saved_at: null, sample_rounds: {}, market_history: {}, spread_history: {} };
+        let STATE_PAYLOAD = { saved_at: null, sample_rounds: {}, market_history: {}, spread_history: {}, session_telemetry: {} };
         let ACTIVE_TICKER = null;
 
         function getWatchlist() {
@@ -586,7 +617,7 @@
                 const skewTxt = (latest.skew_diff_pct !== null && latest.skew_diff_pct !== undefined)
                     ? `Put-Call IV skew stands at ${Number(latest.skew_diff_pct) >= 0 ? "+" : ""}${Number(latest.skew_diff_pct).toFixed(2)}%`
                     : "IV skew is flat";
-                return `Initial snapshot (#${latest.round} at ${latest.timestamp}): Bias is <strong>${escapeHtml(latest.bias)}</strong> (score ${Number(latest.score) >= 0 ? "+" : ""}${Number(latest.score).toFixed(2)}; yellow neutral zone is -0.35 to +0.35). ${volTxt}; ${skewTxt}. Additional scheduled background runs will chart directional momentum.`;
+                return `Initial snapshot (#${latest.round} at ${latest.timestamp}): Bias is <strong>${escapeHtml(latest.bias)}</strong> (score ${Number(latest.score) >= 0 ? "+" : ""}${Number(latest.score).toFixed(2)}; yellow neutral zone is -0.35 to +0.35). ${volTxt}; ${skewTxt}. Additional scheduled market-hours runs will chart directional momentum.`;
             }
 
             const delta = Number(latest.score) - Number(first.score);
@@ -619,7 +650,7 @@
                 spotTxt = ` Underlying moved $${Number(first.spot).toFixed(2)} &rarr; $${Number(latest.spot).toFixed(2)} (${dpPct >= 0 ? "+" : ""}${dpPct.toFixed(2)}%).`;
             }
 
-            return `Across <strong>${n}</strong> recent snapshots (${first.timestamp} &ndash; ${latest.timestamp}), composite order-flow bias ${trend}.${flipTxt}${volTxt}${spotTxt}`;
+            return `Across <strong>${n}</strong> recent market-hours snapshots (${first.timestamp} &ndash; ${latest.timestamp}), composite order-flow bias ${trend}.${flipTxt}${volTxt}${spotTxt}`;
         }
 
         function computeDeltas(values) {
@@ -723,7 +754,7 @@
                     hovermode: "x unified",
                     legend: { orientation: "h", yanchor: "bottom", y: 1.03, xanchor: "left", x: 0 },
                     margin: { l: 60, r: 60, t: 75, b: 50 },
-                    xaxis: { title: "Sample Timestamp", anchor: "y4", showgrid: true },
+                    xaxis: { title: "Sample Timestamp (CT)", anchor: "y4", showgrid: true },
                     yaxis:  { title: "Bias Score", range: [-2.4, 2.4], domain: [0.64, 1.0] },
                     yaxis2: { title: "Spot ($)", overlaying: "y", side: "right", showgrid: false },
                     yaxis3: { title: "Δ Flow (pts)", range: flowRange, zeroline: false, domain: [0.33, 0.57] },
@@ -827,15 +858,33 @@
             }, { responsive: true });
         }
 
+        function updateSessionBadge(snap, tel) {
+            const badge = document.getElementById("session-badge");
+            if (!badge) return;
+            const sInfo = (snap && snap.session_info) ? snap.session_info : {};
+            const isCurrent = Boolean(sInfo.is_current_session);
+            const label = sInfo.session_label || (isCurrent ? "Current Session" : "Previous Session");
+            const sDate = sInfo.session_date || (tel && tel.session_date) || "";
+            const pTag = sInfo.print_tag || (tel && tel.last_pull && tel.last_pull.print_tag) || "";
+            const closedFlag = Boolean(sInfo.market_closed || (tel && tel.market_closed));
+
+            badge.className = "session-badge " + (isCurrent ? "current-session" : "previous-session");
+            const extraParts = [sDate, closedFlag ? "Market Closed" : null, pTag && pTag !== "INTRADAY" ? pTag : null].filter(Boolean);
+            badge.textContent = `Data Shown: ${label}` + (extraParts.length ? ` (${extraParts.join(" · ")})` : "");
+        }
+
         function renderTickerView(ticker) {
             ACTIVE_TICKER = ticker;
             populateWatchlistControls(ticker);
 
             const snap = (SNAPSHOT_PAYLOAD.tickers || {})[ticker];
             const history = (STATE_PAYLOAD.market_history || {})[ticker] || [];
+            const tel = (STATE_PAYLOAD.session_telemetry || {})[ticker] || {};
             const noticeEl = document.getElementById("ticker-notice");
             const warnBanner = document.getElementById("warning-banner");
             const warnList = document.getElementById("warning-list");
+
+            updateSessionBadge(snap, tel);
 
             if (!snap) {
                 if (noticeEl) {
@@ -856,16 +905,26 @@
                 noticeEl.textContent = "";
             }
 
+            const sInfo = snap.session_info || {};
             const spotStr = (snap.spot !== null && snap.spot !== undefined) ? `$${Number(snap.spot).toFixed(2)}` : "N/A";
             const refreshNum = snap.refresh_count ?? snap.sample_rounds ?? (history.length || 1);
             const intervalMin = snap.refresh_interval_minutes ?? SNAPSHOT_PAYLOAD.refresh_interval_minutes ?? 15;
             const sessionWin = (snap.spread_session && snap.spread_session.window_label)
                 ? snap.spread_session.window_label
                 : "08:15–15:15 CT";
-            document.title = `${ticker} Options Scan Dashboard`;
+            const openPrintTime = (sInfo.open_print && sInfo.open_print.trade_time_ct) ? `${sInfo.open_print.trade_time_ct} CT` : "pending";
+            const closePrintTime = (sInfo.close_print && sInfo.close_print.trade_time_ct) ? `${sInfo.close_print.trade_time_ct} CT` : "pending";
+            const lagStr = (sInfo.api_lag_minutes !== undefined && sInfo.api_lag_minutes !== null) ? `~${Number(sInfo.api_lag_minutes).toFixed(0)}m lag` : "";
+
+            document.title = `${ticker} Options Scan Dashboard (${sInfo.session_label || "Snapshot"})`;
             document.getElementById("dashboard-title").textContent = `${ticker} Options Scanner Dashboard`;
             document.getElementById("dashboard-meta").innerHTML =
-                `Underlying Price: <strong>${spotStr}</strong> | Refresh: <strong>#${refreshNum}</strong> | Background Interval: <strong>Every ${intervalMin} min</strong> | Spread Window: <strong>${escapeHtml(sessionWin)}</strong> | Latest Snapshot: <strong>${escapeHtml(snap.fetched_at || "-")}</strong> (${history.length} in trend)`;
+                `Session: <strong>${escapeHtml(sInfo.session_label || "Current Session")}</strong> (${escapeHtml(sInfo.session_date || "-")}) | ` +
+                `Underlying Price: <strong>${spotStr}</strong> | ` +
+                `Open/Close Prints: <strong>${escapeHtml(openPrintTime)} / ${escapeHtml(closePrintTime)}</strong>` +
+                (lagStr ? ` (<strong>${escapeHtml(lagStr)}</strong>)` : "") +
+                ` | Spread Window: <strong>${escapeHtml(sessionWin)}</strong> | ` +
+                `Snapshot Time: <strong>${escapeHtml(snap.fetched_at || "-")}</strong> | Refresh #<strong>${refreshNum}</strong> (Every <strong>${intervalMin}m</strong>)`;
 
             const warnings = Array.isArray(snap.warnings) ? snap.warnings : [];
             if (warnings.length > 0 && warnBanner && warnList) {
